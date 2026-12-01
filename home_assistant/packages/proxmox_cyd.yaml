@@ -1,0 +1,327 @@
+# =============================================================================
+# HOME ASSISTANT - Package para el CYD ESPHome
+# Copiar a: /config/packages/proxmox_cyd.yaml
+# Requiere en configuration.yaml:
+#   homeassistant:
+#     packages: !include_dir_named packages
+#
+# Consulta Proxmox por REST con el token PVE (pulse-monitor@pam!pantalla).
+# El token se lee desde secrets.yaml; NUNCA hardcodeado.
+# Expone sensores "cyd_*" que el CYD consume por la API nativa de ESPHome.
+#
+# NOTA: el detalle de storage se consulta con REST sensors ESTATICOS (uno por
+# storage). El antiguo command_line tenia un desfase: al cambiar de slot, el
+# template leia el atributo viejo y el CYD veia 0 durante 30 s.
+# =============================================================================
+
+rest:
+  # ---------------------- R720xd (192.168.1.5) -----------------------------
+  - resource: "https://192.168.1.5:8006/api2/json/nodes/R720xd/status"
+    scan_interval: 10
+    verify_ssl: false
+    timeout: 30
+    headers:
+      Authorization: !secret proxmox_auth_header_1
+    sensor:
+      - name: "CYD R720 CPU"
+        unique_id: cyd_r720_cpu_raw
+        value_template: "{{ (value_json.data.cpu | float * 100) | round(1) }}"
+        unit_of_measurement: "%"
+      - name: "CYD R720 Memoria usada"
+        unique_id: cyd_r720_mem_used_raw
+        value_template: "{{ value_json.data.memory.used | int }}"
+        unit_of_measurement: "B"
+      - name: "CYD R720 Memoria total"
+        unique_id: cyd_r720_mem_total_raw
+        value_template: "{{ value_json.data.memory.total | int }}"
+        unit_of_measurement: "B"
+      - name: "CYD R720 Uptime"
+        unique_id: cyd_r720_uptime_raw
+        value_template: "{{ value_json.data.uptime | int }}"
+        unit_of_measurement: "s"
+
+  - resource: "https://192.168.1.5:8006/api2/json/nodes/R720xd/storage"
+    scan_interval: 30
+    verify_ssl: false
+    timeout: 30
+    headers:
+      Authorization: !secret proxmox_auth_header_1
+    sensor:
+      - name: "CYD R720 Storage IDs"
+        unique_id: cyd_r720_storage_ids
+        value_template: >-
+          {{ value_json.data
+             | selectattr('content', 'search', 'images')
+             | map(attribute='storage') | join(',') }}
+
+  # Detalle de cada storage del R720xd (URL estatica, sin desfase).
+  - resource: "https://192.168.1.5:8006/api2/json/nodes/R720xd/storage/GarcaliaDD/status"
+    scan_interval: 15
+    verify_ssl: false
+    timeout: 30
+    headers:
+      Authorization: !secret proxmox_auth_header_1
+    sensor:
+      - name: "CYD R720 ST GarcaliaDD"
+        unique_id: cyd_r720_st_garcaliadd
+        value_template: "{{ value_json.data.used | int(0) }}"
+        unit_of_measurement: "B"
+        json_attributes_path: "$.data"
+        json_attributes:
+          - used
+          - total
+
+  - resource: "https://192.168.1.5:8006/api2/json/nodes/R720xd/storage/DD4/status"
+    scan_interval: 15
+    verify_ssl: false
+    timeout: 30
+    headers:
+      Authorization: !secret proxmox_auth_header_1
+    sensor:
+      - name: "CYD R720 ST DD4"
+        unique_id: cyd_r720_st_dd4
+        value_template: "{{ value_json.data.used | int(0) }}"
+        unit_of_measurement: "B"
+        json_attributes_path: "$.data"
+        json_attributes:
+          - used
+          - total
+
+  - resource: "https://192.168.1.5:8006/api2/json/nodes/R720xd/storage/DD3/status"
+    scan_interval: 15
+    verify_ssl: false
+    timeout: 30
+    headers:
+      Authorization: !secret proxmox_auth_header_1
+    sensor:
+      - name: "CYD R720 ST DD3"
+        unique_id: cyd_r720_st_dd3
+        value_template: "{{ value_json.data.used | int(0) }}"
+        unit_of_measurement: "B"
+        json_attributes_path: "$.data"
+        json_attributes:
+          - used
+          - total
+
+  - resource: "https://192.168.1.5:8006/api2/json/nodes/R720xd/storage/local/status"
+    scan_interval: 15
+    verify_ssl: false
+    timeout: 30
+    headers:
+      Authorization: !secret proxmox_auth_header_1
+    sensor:
+      - name: "CYD R720 ST local"
+        unique_id: cyd_r720_st_local
+        value_template: "{{ value_json.data.used | int(0) }}"
+        unit_of_measurement: "B"
+        json_attributes_path: "$.data"
+        json_attributes:
+          - used
+          - total
+
+  - resource: "https://192.168.1.5:8006/api2/json/nodes/R720xd/storage/JARVIS/status"
+    scan_interval: 15
+    verify_ssl: false
+    timeout: 30
+    headers:
+      Authorization: !secret proxmox_auth_header_1
+    sensor:
+      - name: "CYD R720 ST JARVIS"
+        unique_id: cyd_r720_st_jarvis
+        value_template: "{{ value_json.data.used | int(0) }}"
+        unit_of_measurement: "B"
+        json_attributes_path: "$.data"
+        json_attributes:
+          - used
+          - total
+
+  # ---------------------- R620 (192.168.2.205) -----------------------------
+  - resource: "https://192.168.2.205:8006/api2/json/nodes/R620/status"
+    scan_interval: 10
+    verify_ssl: false
+    timeout: 30
+    headers:
+      Authorization: !secret proxmox_auth_header_2
+    sensor:
+      - name: "CYD R620 CPU"
+        unique_id: cyd_r620_cpu_raw
+        value_template: "{{ (value_json.data.cpu | float * 100) | round(1) }}"
+        unit_of_measurement: "%"
+      - name: "CYD R620 Memoria usada"
+        unique_id: cyd_r620_mem_used_raw
+        value_template: "{{ value_json.data.memory.used | int }}"
+        unit_of_measurement: "B"
+      - name: "CYD R620 Memoria total"
+        unique_id: cyd_r620_mem_total_raw
+        value_template: "{{ value_json.data.memory.total | int }}"
+        unit_of_measurement: "B"
+      - name: "CYD R620 Uptime"
+        unique_id: cyd_r620_uptime_raw
+        value_template: "{{ value_json.data.uptime | int }}"
+        unit_of_measurement: "s"
+      # R620 no tiene storages PVE, pero /status expone el rootfs real.
+      - name: "CYD R620 RootFS usado"
+        unique_id: cyd_r620_rootfs_used_raw
+        value_template: "{{ value_json.data.rootfs.used | int(0) }}"
+        unit_of_measurement: "B"
+      - name: "CYD R620 RootFS total"
+        unique_id: cyd_r620_rootfs_total_raw
+        value_template: "{{ value_json.data.rootfs.total | int(0) }}"
+        unit_of_measurement: "B"
+
+  - resource: "https://192.168.2.205:8006/api2/json/nodes/R620/storage"
+    scan_interval: 30
+    verify_ssl: false
+    timeout: 30
+    headers:
+      Authorization: !secret proxmox_auth_header_2
+    sensor:
+      - name: "CYD R620 Storage IDs"
+        unique_id: cyd_r620_storage_ids
+        value_template: >-
+          {{ value_json.data
+             | selectattr('content', 'search', 'images')
+             | map(attribute='storage') | join(',') }}
+
+# ------------------------------------------------------------------------------
+# Sensores derivados: eligen el storage activo segun el slot (input_number).
+# El detalle se lee de los REST sensors estaticos, sin command_line ni desfase.
+# ------------------------------------------------------------------------------
+template:
+  - sensor:
+      - name: "CYD R720 Storage ID"
+        default_entity_id: sensor.cyd_r720_storage_id
+        unique_id: cyd_r720_storage_id
+        state: >-
+          {% set ids = (states('sensor.cyd_r720_storage_ids') | default('', true)).split(',')
+                       | select('ne', '') | list %}
+          {% set n = ids | length %}
+          {{ ids[(states('input_number.cyd_r720_slot') | int(0)) % n] if n > 0 else 'none' }}
+      - name: "CYD R620 Storage ID"
+        default_entity_id: sensor.cyd_r620_storage_id
+        unique_id: cyd_r620_storage_id
+        state: >-
+          {% set ids = (states('sensor.cyd_r620_storage_ids') | default('', true)).split(',')
+                       | select('ne', '') | list %}
+          {% set n = ids | length %}
+          {{ ids[(states('input_number.cyd_r620_slot') | int(0)) % n] if n > 0 else 'none' }}
+      - name: "CYD R720 Storage count"
+        default_entity_id: sensor.cyd_r720_storage_count
+        unique_id: cyd_r720_storage_count
+        state: >-
+          {% set ids = (states('sensor.cyd_r720_storage_ids') | default('', true)).split(',')
+                       | select('ne', '') | list %}
+          {{ ids | length }}
+      - name: "CYD R620 Storage count"
+        default_entity_id: sensor.cyd_r620_storage_count
+        unique_id: cyd_r620_storage_count
+        state: >-
+          {% set ids = (states('sensor.cyd_r620_storage_ids') | default('', true)).split(',')
+                       | select('ne', '') | list %}
+          {{ ids | length }}
+
+      # Detalle activo R720xd: mapeo directo del nombre de storage al sensor REST.
+      - name: "CYD R720 Storage usado"
+        default_entity_id: sensor.cyd_r720_storage_used
+        unique_id: cyd_r720_storage_used
+        unit_of_measurement: "B"
+        state: >-
+          {% set sid = states('sensor.cyd_r720_storage_id') %}
+          {% set map = {'GarcaliaDD': 'sensor.cyd_r720_st_garcaliadd',
+                        'DD4': 'sensor.cyd_r720_st_dd4',
+                        'DD3': 'sensor.cyd_r720_st_dd3',
+                        'local': 'sensor.cyd_r720_st_local',
+                        'JARVIS': 'sensor.cyd_r720_st_jarvis'} %}
+          {{ states(map.get(sid, 'none')) | int(0) }}
+      - name: "CYD R720 Storage total"
+        default_entity_id: sensor.cyd_r720_storage_total
+        unique_id: cyd_r720_storage_total
+        unit_of_measurement: "B"
+        state: >-
+          {% set sid = states('sensor.cyd_r720_storage_id') %}
+          {% set map = {'GarcaliaDD': 'sensor.cyd_r720_st_garcaliadd',
+                        'DD4': 'sensor.cyd_r720_st_dd4',
+                        'DD3': 'sensor.cyd_r720_st_dd3',
+                        'local': 'sensor.cyd_r720_st_local',
+                        'JARVIS': 'sensor.cyd_r720_st_jarvis'} %}
+          {{ state_attr(map.get(sid, 'none'), 'total') | int(0) }}
+
+      # R620: Proxmox devuelve data: [] en /storage, pero /status trae rootfs.
+      - name: "CYD R620 Storage usado"
+        default_entity_id: sensor.cyd_r620_storage_used
+        unique_id: cyd_r620_storage_used
+        unit_of_measurement: "B"
+        state: "{{ states('sensor.cyd_r620_rootfs_usado') | int(0) }}"
+      - name: "CYD R620 Storage total"
+        default_entity_id: sensor.cyd_r620_storage_total
+        unique_id: cyd_r620_storage_total
+        unit_of_measurement: "B"
+        state: "{{ states('sensor.cyd_r620_rootfs_total') | int(0) }}"
+
+input_number:
+  cyd_r720_slot:
+    name: "CYD R720 storage slot"
+    min: 0
+    max: 20
+    step: 1
+    mode: box
+  cyd_r620_slot:
+    name: "CYD R620 storage slot"
+    min: 0
+    max: 20
+    step: 1
+    mode: box
+
+script:
+  cyd_next_r720_slot:
+    sequence:
+      - service: input_number.set_value
+        target:
+          entity_id: input_number.cyd_r720_slot
+        data:
+          value: >-
+            {% set ids = (states('sensor.cyd_r720_storage_ids') | default('', true)).split(',')
+                         | select('ne', '') | list %}
+            {{ ((states('input_number.cyd_r720_slot') | int(0)) + 1)
+               % (ids | length if ids | length > 0 else 1) }}
+  cyd_next_r620_slot:
+    sequence:
+      - service: input_number.set_value
+        target:
+          entity_id: input_number.cyd_r620_slot
+        data:
+          value: >-
+            {% set ids = (states('sensor.cyd_r620_storage_ids') | default('', true)).split(',')
+                         | select('ne', '') | list %}
+            {{ ((states('input_number.cyd_r620_slot') | int(0)) + 1)
+               % (ids | length if ids | length > 0 else 1) }}
+  cyd_termo_mas:
+    description: "Ajusta el objetivo del termostato del salon sumando delta (grados)."
+    fields:
+      delta:
+        description: "Incremento en grados (por ejemplo 0.5 o -0.5)."
+        example: 0.5
+        selector:
+          number:
+            min: -5
+            max: 5
+            step: 0.5
+    sequence:
+      - service: climate.set_temperature
+        target:
+          entity_id: climate.salon_2
+        data:
+          temperature: >-
+            {% set actual = state_attr('climate.salon_2', 'temperature') | float(19.5) %}
+            {% set d = delta | float(0) %}
+            {% set nuevo = (actual + d) | round(1) %}
+            {{ [[nuevo, 7.0] | max, 30.0] | min }}
+
+# ------------------------------------------------------------------------------
+# Seguridad y red:
+# - HA solo sustituye !secret cuando es el VALOR COMPLETO, por eso se usan
+#   cabeceras completas: proxmox_auth_header_1 / _2 (PVEAPIToken=...).
+# - HA (192.168.1.110) alcanza el R620 directamente tras autorizar su IP en
+#   /etc/default/pveproxy. R720: 192.168.1.5:8006, R620: 192.168.2.205:8006.
+# - El CYD tambien consulta ambos nodos por HTTP directo, sin pasar por HA.
+# ------------------------------------------------------------------------------

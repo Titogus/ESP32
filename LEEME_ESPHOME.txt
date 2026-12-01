@@ -1,0 +1,183 @@
+===============================================================================
+GARCALIA.COM - CYD Proxmox con ESPHome (proyecto PARALELO)
+===============================================================================
+
+Este proyecto es INDEPENDIENTE de los sketches Arduino. No los modifica.
+La version definitiva neon en Arduino queda intacta en:
+  D:\Documentos\Opencodo_Proyectos\Garcalia_Proxmox_tema_neon.zip
+
+-------------------------------------------------------------------------------
+QUE HACE
+-------------------------------------------------------------------------------
+- Mismo tema neon ciberpunk. Paginas: Inicio, R720xd (192.168.1.5),
+  R620 (192.168.2.205), Termostato, Graficas 1/2 y TIEMPO de Fuenlabrada.
+- Mismos pines y calibracion tactil que tu sketch definitivo.
+- El CYD consulta Proxmox DIRECTAMENTE por API (verify_ssl: false): /status
+  para los valores actuales y /rrddata?timeframe=week&cf=AVERAGE para las
+  curvas de 24 h. Home Assistant ya no es necesario para ver Proxmox: solo
+  aporta el termostato Netatmo mientras no haya credenciales de app desarrollador.
+- Las graficas se procesan en streaming (sin guardar el JSON de ~174 kB ni
+  usar zlib/PSRAM): se conservan 48 muestras por nodo y se dibujan con widgets
+  "line" de LVGL 9.
+- Los tokens/secretos NO estan hardcodeados: se leen desde secrets.yaml.
+- El CYD consulta ambos nodos DIRECTAMENTE: R720xd 192.168.1.5:8006 y
+  R620 192.168.2.205:8006. La clave esta en el gateway: el DHCP daba
+  192.168.1.1, que NO enruta a 192.168.2.0/24. Se configuro IP fija
+  192.168.1.46 con gateway 192.168.1.10 (verificado: enruta al R620 y a
+  internet). Asi NO hace falta el PC ni el proxy.
+- HA (192.168.1.110) sigue sin poder alcanzar el R620; sus sensores REST
+  necesitarian la misma ruta estatica 192.168.2.0/24 via 192.168.1.10.
+- Fallback retirado: el firmware ya NO usa proxy ni el PC. Verificado en logs:
+  R720 rrddata: 48 muestras / R620 rrddata: 48 muestras, sin errores TLS.
+- Proxmox /status devuelve "cpu" como fraccion (0.152 = 15,2 %). El firmware
+  lo multiplica por 100 para las tarjetas CPU/RAM/DISCO; las graficas RRD ya
+  usaban la escala 0..1 y no se tocaron.
+- Telegram: el CYD consulta getUpdates cada 15 s con un bot DEDICADO
+  (@garcaliaCYDbot) y muestra un recuadro temporal (15 s) en cualquier
+  pagina: 304x128 px, fondo negro, borde cian de 3 px, texto cian
+  montserrat_20 centrado. Sin parpadeos ni pantalla completa. Token y chat ID
+  en secrets.yaml (telegram_url_bot1 / telegram_chat_id). Solo se muestran
+  mensajes del chat 179805107; el offset se guarda en preferences y no se
+  repiten tras un OTA. El buffer de respuesta es 2 kB (1 kB recortaba updates
+  con texto largo; 4 kB fragmentaba el heap). Requiere que ese bot NO sea
+  consultado por otro sistema con getUpdates.
+- Los mensajes enviados POR el bot no generan update y la CYD no los ve.
+  Para que un agente muestre un mensaje en pantalla se expone la accion de
+  API "mostrar_mensaje" (variable texto). Helper: enviar_mensaje_cyd.py
+  (envia a Telegram y ademas lo empuja a la CYD por la API nativa):
+    python enviar_mensaje_cyd.py "Texto"
+    python enviar_mensaje_cyd.py --solo-cyd "Texto"
+- Para evitar que la hora parpadee: el reloj, las tarjetas, el termostato y
+  las graficas solo se actualizan cuando su pagina es la visible (antes se
+  redibujaban las 6 paginas cada segundo). Las respuestas HTTP grandes se
+  escalonan al arrancar (lista de storages a 12 s, estados/RRD a 20 s) y sus
+  buffers se han reducido (6 kB / 3 kB / 2 kB). ESPHome 2026.11 fija el
+  malloc custom de LVGL, asi que no se puede cambiar el pool por sdkconfig.
+- Emojis: el recuadro usa la fuente "montserrat_20_emoji", que combina
+  Montserrat (GF_Latin_Core) con glifos monocromos de Noto Emoji
+  (fonts/NotoEmoji-Regular.ttf, OFL-1.1). Solo estan incluidos los emojis
+  listados en el YAML; los demas se omiten. No hay emojis en color (LVGL 9 +
+  ESPHome no soporta CBDT y no hay PSRAM). No se anadieron glifos de tiempo:
+  la pagina nueva usa texto plano para no fragmentar el heap con buffers
+  de glifo (28x64) durante los picos de HTTP.
+- Pagina de TIEMPO: nueva pantalla "FUENLABRADA" con el estado del cielo,
+  temperatura, sensacion, humedad y hora del dato. La ESP32 consulta
+  Open-Meteo DIRECTAMENTE por HTTPS cada 15 min (sin API key, sin HA y sin
+  PC): lat 40.2844 / lon -3.8728, timezone Europe/Madrid. Respuesta de ~500 B,
+  buffer de 1 kB y Accept-Encoding: identity. El recuadro de Telegram tambien
+  aparece en esta pagina.
+- Dashboard creado en HA: "Proxmox CYD" (url /proxmox-cyd), con una
+  vista "Servidores Proxmox" que muestra ambos servidores y botones para
+  rotar el storage de cada uno.
+- El package usa la sintaxis moderna de HA 2026: "template:" con state: y
+  "command_line:" con sensor: (las formas legacy "platform: template" y
+  "platform: command_line" ya no funcionan en 2026.11).
+
+-------------------------------------------------------------------------------
+ARCHIVOS
+-------------------------------------------------------------------------------
+cyd-proxmox.yaml                    -> configuracion ESPHome del CYD
+secrets.yaml.example                -> plantilla de secretos (copiar/rellenar)
+home_assistant/packages/
+  proxmox_cyd.yaml                  -> package de HA (REST + sensores + scripts)
+home_assistant/scripts/
+  pve_storage_detail.py             -> consulta used/total de cada storage
+home_assistant/secrets.yaml         -> secretos ya rellenados para copiar a HA
+proxy_r620.ps1                      -> proxy TCP opcional (YA NO se usa)
+INSTALAR_EN_HA.sh                   -> instalador unico para el terminal de HA
+LEEME_ESPHOME.txt                   -> este archivo
+
+-------------------------------------------------------------------------------
+PASO 1 - Secretos del CYD
+-------------------------------------------------------------------------------
+1. secrets.yaml YA esta rellenado con tu WiFi, clave API, OTA y fuentes.
+   (secrets.yaml.example es solo la plantilla segura: no contiene datos reales).
+2. Copia fuentes TTF Montserrat a la carpeta fonts/ (o ajusta las rutas en
+   secrets.yaml). ESPHome necesita TTF/OTF, no los .h de Linuxtronix.
+3. secrets.yaml incluye tambien proxmox_auth_header_1 (R720xd) y
+   proxmox_auth_header_2 (R620), copiados de home_assistant/secrets.yaml.
+   El CYD los usa para las consultas directas a las APIs de Proxmox.
+
+-------------------------------------------------------------------------------
+PASO 2 - Home Assistant
+-------------------------------------------------------------------------------
+1. Asegurate de tener en configuration.yaml:
+     homeassistant:
+       packages: !include_dir_named packages
+2. Copia:
+     home_assistant/packages/proxmox_cyd.yaml     -> /config/packages/
+     home_assistant/scripts/pve_storage_detail.py -> /config/scripts/
+3. Copia home_assistant/secrets.yaml a /config/secrets.yaml (o fusiona sus
+   claves con tu secrets.yaml actual). Contiene DOS tokens Proxmox, uno por
+   nodo, y las cabeceras de autenticacion completas:
+     proxmox_auth_header_1 -> R720xd (192.168.1.5)
+     proxmox_auth_header_2 -> R620   (192.168.2.205)
+   Importante: HA solo sustituye !secret cuando es el VALOR COMPLETO, por eso
+   se usan cabeceras enteras y no !secret dentro de una cadena.
+4. Reinicia HA. Revisa en Desarrollador > Estado los sensores "sensor.cyd_*".
+
+-------------------------------------------------------------------------------
+PASO 3 - Compilar y flashear el CYD
+-------------------------------------------------------------------------------
+OPcion mas facil (ya instalada en este PC):
+   Doble clic en COMPILAR_Y_FLASHEAR.bat
+   Compila y pregunta el puerto COM; por defecto usa COM5 (USB-SERIAL CH340).
+   Si el puerto es otro, escribe el nuevo (por ejemplo COM3) y pulsa Enter.
+
+Datos de la instalacion local:
+   Python:   C:\Users\gusga\AppData\Local\Programs\Python\Python312\python.exe
+   ESPHome:  2026.11.0
+   CLI:      C:\Users\gusga\AppData\Local\Programs\Python\Python312\Scripts\esphome.exe
+   Modulo:   C:\Users\gusga\AppData\Local\Programs\Python\Python312\Lib\site-packages\esphome
+
+Comandos manuales equivalentes (desde esta carpeta):
+   "C:\Users\gusga\AppData\Local\Programs\Python\Python312\python.exe" -m esphome compile cyd-proxmox.yaml
+   "C:\Users\gusga\AppData\Local\Programs\Python\Python312\python.exe" -m esphome upload cyd-proxmox.yaml --device COM5
+
+Opcion con Dashboard web (opcional):
+   "C:\Users\gusga\AppData\Local\Programs\Python\Python312\Scripts\esphome.exe" dashboard .
+   Despues abre http://localhost:6052 y pulsa Install sobre cyd-proxmox.
+
+-------------------------------------------------------------------------------
+PASO 4 - Emparejar en Home Assistant
+-------------------------------------------------------------------------------
+Aparecera "CYD Proxmox" en Ajustes > Dispositivos y servicios > ESPHome.
+La clave API es la del secrets.yaml.
+
+-------------------------------------------------------------------------------
+NAVEGACION TACTIL (identica al tema neon)
+-------------------------------------------------------------------------------
+- Inicio: mitad izquierda -> R720xd, mitad derecha -> R620.
+- En R720xd/R620: tocar la cabecera (y <= 40) -> volver al inicio.
+- En R720xd: tocar el bloque DISCO (x_crudo 190..215) -> rota el storage.
+  El CYD descarga la lista de /nodes/R720xd/storage, la ordena y consulta
+  /storage/{id}/status del slot activo: contador 1/5..5/5 y datos reales.
+  Ya no usa el input_number ni el script de HA para el disco.
+- En R620: el unico storage es ROOTFS; la pulsacion no cambia nada.
+- Franja derecha (x_crudo 185..239): entrada/salida de GRAFICAS. Desde la
+  pagina de TIEMPO tambien vuelve al inicio.
+- Franja superior (x_crudo 0..54) partida en dos. La calibracion real de la
+  pantalla invierte el eje y, por eso la izquierda fisica es y_crudo alto:
+    mitad izquierda (y_crudo 160..319) -> TIEMPO / volver al inicio;
+    mitad derecha  (y_crudo 0..159)   -> TERMOSTATO / volver al inicio.
+- En GRAFICAS, la mitad derecha de la franja superior (y_crudo 0..159) alterna
+  R720xd/R620 o vuelve al inicio. Muestra CPU+carga, RAM, red (IN/OUT) y disco
+  con curvas de 24 h.
+- Termostato: mitad izquierda baja -0.5 C, mitad derecha alta +0.5 C
+  (throttle de 30 s por el limite de la API Netatmo).
+
+-------------------------------------------------------------------------------
+PINES (confirmados de tu sketch Arduino)
+-------------------------------------------------------------------------------
+Pantalla ILI9341: SCLK 14 / MOSI 13 / MISO 12 / CS 15 / DC 2 / BL 21
+Tacto XPT2046:    SCLK 25 / MOSI 32 / MISO 39 / CS 33 / IRQ 36
+Calibracion:      X 508..3539, Y 613..3469
+
+-------------------------------------------------------------------------------
+IMPORTANTE
+-------------------------------------------------------------------------------
+- No activar PSRAM: el CYD WROOM-32 no la tiene. buffer_size: 25%.
+- Si la pantalla sale invertida o con colores raros, cambiar:
+    invert_colors: true   y/o   color_order: bgr
+- No subas secrets.yaml a ningun repositorio.
+- No modificar los ZIPs Arduino hasta confirmar que la POC LVGL 9 compila.

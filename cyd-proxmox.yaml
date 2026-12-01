@@ -1,0 +1,2785 @@
+# =============================================================================
+# GARCALIA.COM - CYD ESP32-2432S028R con ESPHome + LVGL 9
+# Proyecto PARALELO e independiente. No toca los proyectos Arduino.
+# Tema neon ciberpunk: 3 pantallas (inicio, R720xd, R620).
+#
+# Los datos de Proxmox los consulta el CYD directamente por API (rrddata +
+# status), con token en secrets.yaml. Home Assistant solo aporta el termostato
+# Netatmo mientras no haya credenciales de app desarrollador.
+# =============================================================================
+
+substitutions:
+  name: cyd-proxmox
+  friendly_name: "CYD Proxmox"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  platformio_options:
+    board_build.f_flash: 40000000L
+    board_build.flash_mode: dio
+  # Parser streaming de rrddata (sin guardar el JSON completo ni usar zlib).
+  includes:
+    - rrd_agg.h
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+  # ESPHome 2026.11 fija LV_STDLIB_CUSTOM en LVGL 9, asi que no se puede cambiar
+  # el pool por sdkconfig. Para evitar que la hora parpadee se limitan las
+  # actualizaciones de etiquetas a la pagina visible y se reducen los picos de
+  # memoria de las respuestas HTTP.
+
+# Sin PSRAM (tu placa es WROOM-32). Buffer LVGL pequeño mas abajo.
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  # Necesario para que el CYD pueda avanzar el almacenamiento en HA.
+  homeassistant_services: true
+  # Un agente puede empujar un texto directamente a la CYD sin pasar por HA.
+  # getUpdates solo ve mensajes que el USUARIO envia al bot; los mensajes que
+  # envia el bot no generan update, por eso existe esta accion.
+  actions:
+    - action: mostrar_mensaje
+      description: "Muestra un mensaje temporal en la CYD"
+      variables:
+        texto: string
+      then:
+        - lambda: |-
+            std::string s = texto;
+            if (s.size() > 100)
+              s = s.substr(0, 100);
+            id(tg_texto) = s;
+            id(tg_hasta) = millis() + 15000;
+            ESP_LOGI("telegram", "API mensaje: %.60s", s.c_str());
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Gateway 192.168.1.10 tiene ruta a 192.168.2.0/24 (R620) y salida a internet.
+  # El gateway por DHCP (192.168.1.1) no enruta hacia la red del R620.
+  manual_ip:
+    static_ip: 192.168.1.46
+    gateway: 192.168.1.10
+    subnet: 255.255.255.0
+    dns1: 192.168.1.1
+    dns2: 8.8.8.8
+  ap:
+    ssid: "CYD-Proxmox-Fallback"
+    password: !secret fallback_password
+
+captive_portal:
+
+# -----------------------------------------------------------------------------
+# Cliente HTTP directo a Proxmox y Telegram. Los certificados de los dos
+# equipos Proxmox son autofirmados, por eso verify_ssl: false (afecta tambien
+# a Telegram, que va por HTTPS). Ambos nodos se consultan directamente:
+# R720xd 192.168.1.5:8006 y R620 192.168.2.205:8006 (sin proxy ni PC).
+# -----------------------------------------------------------------------------
+http_request:
+  id: http_proxmox
+  timeout: 25s
+  verify_ssl: false
+  # 2 para que el polling de Telegram no choque con las consultas Proxmox.
+  max_concurrent_requests: 2
+
+# -----------------------------------------------------------------------------
+# Reloj (SNTP). Zona horaria de España.
+# -----------------------------------------------------------------------------
+time:
+  - platform: sntp
+    id: reloj
+    timezone: Europe/Madrid
+    servers:
+      - 0.es.pool.ntp.org
+      - 1.es.pool.ntp.org
+
+# -----------------------------------------------------------------------------
+# SPI: la CYD tiene DOS buses SPI separados (confirmado en tu sketch Arduino).
+#   Pantalla: SCLK 14 / MOSI 13 / MISO 12
+#   Tacto:    SCLK 25 / MOSI 32 / MISO 39 / CS 33 / IRQ 36
+# -----------------------------------------------------------------------------
+spi:
+  - id: spi_pantalla
+    clk_pin: GPIO14
+    mosi_pin: GPIO13
+    miso_pin: GPIO12
+  - id: spi_tacto
+    clk_pin: GPIO25
+    mosi_pin: GPIO32
+    miso_pin: GPIO39
+
+# -----------------------------------------------------------------------------
+# Backlight (GPIO21)
+# -----------------------------------------------------------------------------
+output:
+  - platform: ledc
+    pin: GPIO21
+    id: backlight_pwm
+    frequency: 1000 Hz
+
+light:
+  - platform: monochromatic
+    name: "Backlight CYD"
+    id: backlight
+    output: backlight_pwm
+    restore_mode: ALWAYS_ON
+    default_transition_length: 0s
+
+# -----------------------------------------------------------------------------
+# Pantalla ILI9341 320x240
+# -----------------------------------------------------------------------------
+display:
+  - platform: ili9xxx
+    id: tft
+    model: ILI9341
+    spi_id: spi_pantalla
+    cs_pin: GPIO15
+    dc_pin: GPIO2
+    # Panel nativo en vertical (240x320). Con lvgl rotation: 90 el lienzo
+    # logico queda en 320x240, que es para lo que esta disenada la UI.
+    dimensions:
+      width: 240
+      height: 320
+    invert_colors: false
+    color_order: rgb
+    data_rate: 27MHz
+    auto_clear_enabled: false
+    update_interval: never
+
+# -----------------------------------------------------------------------------
+# Tacto XPT2046 (calibración tomada de tu sketch definitivo)
+# -----------------------------------------------------------------------------
+touchscreen:
+  - platform: xpt2046
+    id: tacto
+    display: tft
+    spi_id: spi_tacto
+    cs_pin: GPIO33
+    # Sin interrupt_pin: ESPHome mantiene el sondeo cada 50 ms. Con interrupcion
+    # el componente detiene el poller y el Depending del IRQ (GPIO36 es
+    # input-only y no admite pull-up interno) puede dejar el tacto sin eventos.
+    update_interval: 50ms
+    threshold: 400
+    calibration:
+      x_min: 508
+      x_max: 3539
+      y_min: 613
+      y_max: 3469
+
+# -----------------------------------------------------------------------------
+# Datos publicados por Home Assistant (package proxmox_cyd.yaml)
+# -----------------------------------------------------------------------------
+sensor:
+  # Proxmox 1 y 2: los lee el CYD directamente de la API de cada servidor.
+  # Estos sensores son solo espejo local para la API de ESPHome; la pantalla
+  # usa las Variables globales y no necesita que Home Assistant este activo.
+  - platform: template
+    id: r720_cpu
+    internal: true
+    lambda: 'return id(d_r720_cpu);'
+    update_interval: 60s
+  - platform: template
+    id: r720_mem_used
+    internal: true
+    lambda: 'return id(d_r720_mem_used);'
+    update_interval: 60s
+  - platform: template
+    id: r720_mem_total
+    internal: true
+    lambda: 'return id(d_r720_mem_total);'
+    update_interval: 60s
+  - platform: template
+    id: r720_uptime
+    internal: true
+    lambda: 'return id(d_r720_uptime);'
+    update_interval: 60s
+  - platform: template
+    id: r720_disk_total
+    internal: true
+    lambda: 'return id(d_r720_disk_total);'
+    update_interval: 60s
+  - platform: template
+    id: r720_disk_used
+    internal: true
+    lambda: 'return id(d_r720_disk_used);'
+    update_interval: 60s
+  - platform: template
+    id: r720_disk_count
+    internal: true
+    lambda: 'return id(d_r720_disk_count);'
+    update_interval: 60s
+  - platform: template
+    id: r720_slot
+    internal: true
+    lambda: 'return id(d_r720_slot);'
+    update_interval: 60s
+
+  - platform: template
+    id: r620_cpu
+    internal: true
+    lambda: 'return id(d_r620_cpu);'
+    update_interval: 60s
+  - platform: template
+    id: r620_mem_used
+    internal: true
+    lambda: 'return id(d_r620_mem_used);'
+    update_interval: 60s
+  - platform: template
+    id: r620_mem_total
+    internal: true
+    lambda: 'return id(d_r620_mem_total);'
+    update_interval: 60s
+  - platform: template
+    id: r620_uptime
+    internal: true
+    lambda: 'return id(d_r620_uptime);'
+    update_interval: 60s
+  - platform: template
+    id: r620_disk_total
+    internal: true
+    lambda: 'return id(d_r620_disk_total);'
+    update_interval: 60s
+  - platform: template
+    id: r620_disk_used
+    internal: true
+    lambda: 'return id(d_r620_disk_used);'
+    update_interval: 60s
+  - platform: template
+    id: r620_disk_count
+    internal: true
+    lambda: 'return id(d_r620_disk_count);'
+    update_interval: 60s
+  - platform: template
+    id: r620_slot
+    internal: true
+    lambda: 'return id(d_r620_slot);'
+    update_interval: 60s
+
+  # Termostato Netatmo del salon (climate.salon_2 es la entidad operativa;
+  # climate.salon esta unavailable). Un sensor por atributo: HA 2026 no
+  # permite el mismo entity_id en varias plataformas con attribute distinto.
+  - platform: homeassistant
+    entity_id: sensor.salon_temperatura
+    id: termo_ambiente
+    internal: true
+  - platform: homeassistant
+    entity_id: climate.salon_2
+    attribute: temperature
+    id: termo_objetivo
+    internal: true
+  # Temperatura que el propio termostato esta midiendo en la sala.
+  - platform: homeassistant
+    entity_id: climate.salon_2
+    attribute: current_temperature
+    id: termo_sala
+    internal: true
+
+globals:
+  # Valores directos de Proxmox (los actualiza el parseo de /status).
+  - id: d_r720_cpu
+    type: float
+    restore_value: no
+    initial_value: '0'
+  - id: d_r720_mem_used
+    type: float
+    restore_value: no
+    initial_value: '0'
+  - id: d_r720_mem_total
+    type: float
+    restore_value: no
+    initial_value: '0'
+  - id: d_r720_uptime
+    type: float
+    restore_value: no
+    initial_value: '0'
+  - id: d_r720_disk_total
+    type: float
+    restore_value: no
+    initial_value: '0'
+  - id: d_r720_disk_used
+    type: float
+    restore_value: no
+    initial_value: '0'
+  - id: d_r720_disk_count
+    type: float
+    restore_value: no
+    initial_value: '1'
+  - id: d_r720_slot
+    type: float
+    restore_value: no
+    initial_value: '0'
+  # "id1,id2,..." obtenido de /nodes/R720xd/storage (solo content=images).
+  - id: d_r720_storage_ids
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+
+  - id: d_r620_cpu
+    type: float
+    restore_value: no
+    initial_value: '0'
+  - id: d_r620_mem_used
+    type: float
+    restore_value: no
+    initial_value: '0'
+  - id: d_r620_mem_total
+    type: float
+    restore_value: no
+    initial_value: '0'
+  - id: d_r620_uptime
+    type: float
+    restore_value: no
+    initial_value: '0'
+  - id: d_r620_disk_total
+    type: float
+    restore_value: no
+    initial_value: '0'
+  - id: d_r620_disk_used
+    type: float
+    restore_value: no
+    initial_value: '0'
+  - id: d_r620_disk_count
+    type: float
+    restore_value: no
+    initial_value: '1'
+  - id: d_r620_slot
+    type: float
+    restore_value: no
+    initial_value: '0'
+
+  - id: termo_ultimo_cambio
+    type: unsigned long
+    restore_value: no
+    initial_value: '0'
+
+  # Telegram: URL base con token en secrets.yaml y offset por bot.
+  - id: tg_url
+    type: std::string
+    restore_value: no
+    initial_value: !secret telegram_url_bot1
+  - id: tg_chat_id
+    type: int
+    restore_value: no
+    initial_value: !secret telegram_chat_id
+  - id: tg_offset
+    type: int
+    # Conservar el offset tras OTA: si se reinicia a 0, Telegram devuelve otra
+    # vez el ultimo update y puede no caber en el buffer de respuesta.
+    restore_value: yes
+    initial_value: '0'
+  - id: tg_texto
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: tg_hasta
+    type: unsigned long
+    restore_value: no
+    initial_value: '0'
+  - id: tg_visible
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: tg_activo
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+  # Tiempo de Fuenlabrada (Open-Meteo directo, sin clave ni Home Assistant).
+  # -999 = todavia no se ha recibido una respuesta valida.
+  - id: w_temp
+    type: float
+    restore_value: no
+    initial_value: '-999'
+  - id: w_apar
+    type: float
+    restore_value: no
+    initial_value: '-999'
+  - id: w_hum
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: w_code
+    type: int
+    restore_value: no
+    initial_value: '-999'
+  - id: w_hora
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+
+text_sensor:
+  # El nombre del storage activo lo calcula el CYD desde la lista descargada
+  # de la API de Proxmox. No depende de Home Assistant.
+  - platform: template
+    id: r720_storage_id
+    internal: true
+    lambda: 'return storage_id_at(id(d_r720_storage_ids), (int) id(d_r720_slot));'
+    update_interval: 1s
+  - platform: template
+    id: r620_storage_id
+    internal: true
+    lambda: 'return std::string("ROOTFS");'
+    update_interval: 60s
+  - platform: homeassistant
+    entity_id: climate.salon_2
+    attribute: preset_mode
+    id: termo_modo
+    internal: true
+
+# -----------------------------------------------------------------------------
+# Zonas tactiles (coordenadas CRUDAS del XPT2046, ya rotadas por LVGL):
+#   x_crudo = y_logico      y_crudo = x_logico   (NO invertir el eje X)
+#   parte alta  y_logico<=54   -> x_crudo<=54
+#   barra disco y_logico 190..215 -> x_crudo 190..215
+# El filtro por pagina se hace con lvgl.page.is_showing en cada accion.
+# -----------------------------------------------------------------------------
+binary_sensor:
+  - platform: touchscreen
+    touchscreen_id: tacto
+    name: "Zona inicio R720xd"
+    internal: true
+    # Mitad izquierda del area central.
+    x_min: 55
+    x_max: 184
+    y_min: 0
+    y_max: 159
+    on_press:
+      - logger.log:
+          format: "TACTIL: inicio R720 x=%d y=%d"
+          args: [x, y]
+      - if:
+          condition:
+            lvgl.page.is_showing: page_inicio
+          then:
+            - lvgl.page.show:
+                id: page_r720
+
+  - platform: touchscreen
+    touchscreen_id: tacto
+    name: "Zona inicio R620"
+    internal: true
+    # Mitad derecha del area central.
+    x_min: 55
+    x_max: 184
+    y_min: 160
+    y_max: 319
+    on_press:
+      - logger.log:
+          format: "TACTIL: inicio R620 x=%d y=%d"
+          args: [x, y]
+      - if:
+          condition:
+            lvgl.page.is_showing: page_inicio
+          then:
+            - lvgl.page.show:
+                id: page_r620
+
+  - platform: touchscreen
+    touchscreen_id: tacto
+    name: "Zona graficas"
+    internal: true
+    # Franja derecha del inicio: entra en las graficas. En las graficas,
+    # la misma franja vuelve al inicio (no hay texto de instruccion).
+    x_min: 185
+    x_max: 239
+    y_min: 0
+    y_max: 319
+    on_press:
+      - logger.log:
+          format: "TACTIL: graficas x=%d y=%d"
+          args: [x, y]
+      - if:
+          condition:
+            lvgl.page.is_showing: page_inicio
+          then:
+            - lvgl.page.show:
+                id: page_graficas_1
+          else:
+            - if:
+                condition:
+                  lvgl.page.is_showing: page_graficas_1
+                then:
+                  - lvgl.page.show:
+                      id: page_inicio
+                else:
+                  - if:
+                      condition:
+                        lvgl.page.is_showing: page_graficas_2
+                      then:
+                        - lvgl.page.show:
+                            id: page_inicio
+                      else:
+                        - if:
+                            condition:
+                              lvgl.page.is_showing: page_tiempo
+                            then:
+                              - lvgl.page.show:
+                                  id: page_inicio
+
+  - platform: touchscreen
+    touchscreen_id: tacto
+    name: "Zona tiempo"
+    internal: true
+    # Mitad IZQUIERDA fisica de la franja superior. La calibracion real invierte
+    # el eje y: la izquierda fisica cae en y_crudo 160..319.
+    # Entrada directa a la pagina del tiempo de Fuenlabrada.
+    x_min: 0
+    x_max: 54
+    y_min: 160
+    y_max: 319
+    on_press:
+      - logger.log:
+          format: "TACTIL: tiempo x=%d y=%d"
+          args: [x, y]
+      - if:
+          condition:
+            lvgl.page.is_showing: page_inicio
+          then:
+            - lvgl.page.show:
+                id: page_tiempo
+          else:
+            - if:
+                condition:
+                  lvgl.page.is_showing: page_tiempo
+                then:
+                  - lvgl.page.show:
+                      id: page_inicio
+
+  - platform: touchscreen
+    touchscreen_id: tacto
+    name: "Zona parte alta"
+    internal: true
+    # Mitad DERECHA fisica de la franja superior (y_crudo 0..159).
+    # Termostato y alternancia de graficas como antes.
+    x_min: 0
+    x_max: 54
+    y_min: 0
+    y_max: 159
+    on_press:
+      - logger.log:
+          format: "TACTIL: arriba x=%d y=%d"
+          args: [x, y]
+      - if:
+          condition:
+            lvgl.page.is_showing: page_inicio
+          then:
+            - lvgl.page.show:
+                id: page_termo
+          else:
+            - if:
+                condition:
+                  lvgl.page.is_showing: page_termo
+                then:
+                  - lvgl.page.show:
+                      id: page_inicio
+                else:
+                  - if:
+                      condition:
+                        lvgl.page.is_showing: page_graficas_1
+                      then:
+                        - lvgl.page.show:
+                            id: page_graficas_2
+                      else:
+                        - if:
+                            condition:
+                              lvgl.page.is_showing: page_graficas_2
+                            then:
+                              - lvgl.page.show:
+                                  id: page_graficas_1
+                            else:
+                              - lvgl.page.show:
+                                  id: page_inicio
+
+  - platform: touchscreen
+    touchscreen_id: tacto
+    name: "Zona barra disco"
+    internal: true
+    x_min: 190
+    x_max: 215
+    y_min: 0
+    y_max: 319
+    on_press:
+      - logger.log:
+          format: "TACTIL: disco x=%d y=%d"
+          args: [x, y]
+      - if:
+          condition:
+            lvgl.page.is_showing: page_r720
+          then:
+            - lambda: |-
+                int n = storage_count(id(d_r720_storage_ids));
+                if (n <= 0)
+                  n = 1;
+                id(d_r720_slot) = fmodf(id(d_r720_slot) + 1, (float) n);
+                ESP_LOGI("storage", "R720 slot -> %d/%d (%s)",
+                         (int) id(d_r720_slot) + 1, n,
+                         storage_id_at(id(d_r720_storage_ids), (int) id(d_r720_slot)).c_str());
+            - script.execute: fetch_r720_storage
+      - if:
+          condition:
+            lvgl.page.is_showing: page_r620
+          then:
+            - logger.log: "R620: unico storage ROOTFS (no rota)"
+
+  - platform: touchscreen
+    touchscreen_id: tacto
+    name: "Zona termo menos"
+    internal: true
+    # Cubre toda la franja central (y_logico 55..239) y la mitad izquierda.
+    x_min: 55
+    x_max: 239
+    y_min: 0
+    y_max: 159
+    on_press:
+      - logger.log:
+          format: "TACTIL: termo - x=%d y=%d"
+          args: [x, y]
+      - if:
+          condition:
+            lvgl.page.is_showing: page_termo
+          then:
+            - if:
+                condition:
+                  lambda: 'return millis() - id(termo_ultimo_cambio) >= 30000;'
+                then:
+                  - lambda: 'id(termo_ultimo_cambio) = millis();'
+                  - logger.log: "TERMO: enviando -0.5"
+                  - homeassistant.action:
+                      action: script.cyd_termo_mas
+                      data:
+                        delta: "-0.5"
+                else:
+                  - logger.log: "TERMO: ignorado por throttle 30s"
+          else:
+            - logger.log: "TERMO: zona pulsada pero page_termo no activa"
+
+  - platform: touchscreen
+    touchscreen_id: tacto
+    name: "Zona termo mas"
+    internal: true
+    # Cubre toda la franja central (y_logico 55..239) y la mitad derecha.
+    x_min: 55
+    x_max: 239
+    y_min: 160
+    y_max: 319
+    on_press:
+      - logger.log:
+          format: "TACTIL: termo + x=%d y=%d"
+          args: [x, y]
+      - if:
+          condition:
+            lvgl.page.is_showing: page_termo
+          then:
+            - if:
+                condition:
+                  lambda: 'return millis() - id(termo_ultimo_cambio) >= 30000;'
+                then:
+                  - lambda: 'id(termo_ultimo_cambio) = millis();'
+                  - logger.log: "TERMO: enviando +0.5"
+                  - homeassistant.action:
+                      action: script.cyd_termo_mas
+                      data:
+                        delta: "0.5"
+                else:
+                  - logger.log: "TERMO: ignorado por throttle 30s"
+          else:
+            - logger.log: "TERMO: zona pulsada pero page_termo no activa"
+
+# -----------------------------------------------------------------------------
+# LVGL 9 - tema neon
+# -----------------------------------------------------------------------------
+# Fuentes TTF: en ESPHome 2026 se declaran aqui (antes iban dentro de lvgl).
+font:
+  - id: montserrat_8
+    file: !secret font_montserrat_8
+    size: 12
+  - id: montserrat_10
+    file: !secret font_montserrat_10
+    size: 14
+  - id: montserrat_14
+    file: !secret font_montserrat_14
+    size: 18
+  - id: montserrat_20
+    file: !secret font_montserrat_20
+    size: 26
+  # Misma fuente del recuadro, con emojis monocromos añadidos desde Noto Emoji.
+  # Solo se incluyen los codigos listados: el TTF completo no cabe en la flash.
+  - id: montserrat_20_emoji
+    file: !secret font_montserrat_20
+    size: 26
+    glyphsets:
+      - GF_Latin_Core
+    extras:
+      - file: fonts/NotoEmoji-Regular.ttf
+        glyphs: "😀😃😄😁😆😅😂🤣😊😍😎🤔😴😭😡👍👎👏🙌🔥✅❌⚠💡💰📈📉📊🚀⏰⏳❤💔🎉🔔🚨🔧🧠👀🙏💪😉😜🤝⭐🌟☀🌈🍀☕🏆🎯📌✨💬📱💻🔒🔓🔑"
+  - id: montserrat_48
+    file: !secret font_montserrat_48
+    size: 58
+
+lvgl:
+  displays:
+    - tft
+  # Igual que tft.setRotation(1) en tu sketch Arduino (90 grados).
+  # En ESPHome 2026 el tacto se rota automaticamente con este ajuste.
+  rotation: 90
+  buffer_size: 25%
+  refresh_interval: 16ms
+  theme:
+    dark_mode: false
+
+  pages:
+
+    # ----------------------------- PANTALLA INICIO --------------------------
+    - id: page_inicio
+      bg_color: 0x100421
+      pad_all: 0
+      scrollbar_mode: "OFF"
+      widgets:
+        - label:
+            id: ini_guiones_sup
+            x: 8
+            y: 8
+            text: "- - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
+            text_font: montserrat_8
+            text_color: 0x300442
+        - label:
+            id: ini_titulo
+            x: 0
+            y: 20
+            width: 320
+            height: 34
+            align: TOP_MID
+            text: "GARCALIA.COM"
+            text_font: montserrat_20
+            text_color: 0xBDFF00
+            text_align: CENTER
+        - obj:
+            x: 15
+            y: 56
+            width: 290
+            height: 1
+            bg_color: 0xFF2C94
+            bg_opa: COVER
+            border_width: 0
+        - obj:
+            x: 15
+            y: 57
+            width: 290
+            height: 1
+            bg_color: 0xBDFF00
+            bg_opa: COVER
+            border_width: 0
+        - label:
+            id: ini_fecha_titulo
+            x: 0
+            y: 76
+            width: 320
+            text: "FECHA"
+            text_font: montserrat_10
+            text_color: 0x9A8FA8
+            text_align: CENTER
+        - label:
+            id: ini_fecha
+            x: 0
+            y: 96
+            width: 320
+            text: "--/--/----"
+            text_font: montserrat_20
+            text_color: 0x9A8FA8
+            text_align: CENTER
+        - label:
+            id: ini_hora_titulo
+            x: 0
+            y: 146
+            width: 320
+            text: "HORA"
+            text_font: montserrat_10
+            text_color: 0x9A8FA8
+            text_align: CENTER
+        - label:
+            id: ini_hora
+            x: 0
+            y: 168
+            width: 320
+            text: "--:--:--"
+            text_font: montserrat_48
+            text_color: 0xFF2C94
+            text_align: CENTER
+        - obj:
+            x: 10
+            y: 229
+            width: 300
+            height: 1
+            bg_color: 0xBDFF00
+            bg_opa: COVER
+            border_width: 0
+        - obj:
+            x: 10
+            y: 230
+            width: 300
+            height: 1
+            bg_color: 0xFF2C94
+            bg_opa: COVER
+            border_width: 0
+        - label:
+            id: ini_guiones_inf
+            x: 8
+            y: 231
+            text: "- - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
+            text_font: montserrat_8
+            text_color: 0x300442
+        - label:
+            id: tg_banner_ini
+            x: 8
+            y: 56
+            width: 304
+            height: 128
+            bg_color: 0x000000
+            bg_opa: COVER
+            border_width: 3
+            border_color: 0x00FFFF
+            radius: 12
+            pad_all: 14
+            text: ""
+            text_font: montserrat_20_emoji
+            text_color: 0x00FFFF
+            text_align: CENTER
+            clickable: false
+            hidden: true
+
+    # ----------------------------- PANEL R720xd -----------------------------
+    - id: page_r720
+      bg_color: 0x100421
+      pad_all: 0
+      scrollbar_mode: "OFF"
+      widgets:
+        - label:
+            x: 0
+            y: 4
+            width: 320
+            text: "GARCALIA.COM"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+            text_align: CENTER
+        - label:
+            id: r720_fecha
+            x: 12
+            y: 17
+            width: 130
+            text: "--/--/----"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+        - label:
+            id: r720_hora
+            x: 200
+            y: 17
+            width: 108
+            text: "--:--:--"
+            text_font: montserrat_10
+            text_color: 0xFF2C94
+            text_align: RIGHT
+        - obj:
+            x: 10
+            y: 39
+            width: 300
+            height: 1
+            bg_color: 0xBDFF00
+            bg_opa: COVER
+            border_width: 0
+        - obj:
+            x: 10
+            y: 40
+            width: 300
+            height: 1
+            bg_color: 0xFF2C94
+            bg_opa: COVER
+            border_width: 0
+
+        - label:
+            x: 12
+            y: 46
+            text: "PROXMOX 1"
+            text_font: montserrat_14
+            text_color: 0xFFFFFF
+        - label:
+            x: 110
+            y: 46
+            text: "R720xd"
+            text_font: montserrat_14
+            text_color: 0x9A8FA8
+        - obj:
+            x: 243
+            y: 42
+            width: 68
+            height: 25
+            bg_color: 0x300442
+            border_width: 1
+            border_color: 0xBDFF00
+            radius: 6
+        - label:
+            id: r720_estado
+            x: 243
+            y: 47
+            width: 68
+            text: "ONLINE"
+            text_font: montserrat_8
+            text_color: 0xBDFF00
+            text_align: CENTER
+
+        - label:
+            x: 12
+            y: 70
+            text: "CPU"
+            text_font: montserrat_14
+            text_color: 0xBDFF00
+        - label:
+            id: r720_cpu_txt
+            x: 220
+            y: 70
+            width: 86
+            text: "--.- %"
+            text_font: montserrat_14
+            text_color: 0xFFFFFF
+            text_align: RIGHT
+        - bar:
+            id: r720_cpu_bar
+            x: 12
+            y: 90
+            width: 296
+            height: 10
+            min_value: 0
+            max_value: 100
+            value: 0
+            bg_color: 0x300442
+            border_width: 1
+            border_color: 0xBDFF00
+            radius: 5
+            indicator:
+              bg_color: 0xBDFF00
+              radius: 3
+
+        - label:
+            x: 12
+            y: 109
+            text: "MEMORIA RAM"
+            text_font: montserrat_14
+            text_color: 0xFF2C94
+        - label:
+            id: r720_ram_txt
+            x: 20
+            y: 128
+            width: 280
+            text: "-- / -- GB"
+            text_font: montserrat_14
+            text_color: 0xFFFFFF
+            text_align: CENTER
+        - bar:
+            id: r720_ram_bar
+            x: 12
+            y: 147
+            width: 296
+            height: 10
+            min_value: 0
+            max_value: 100
+            value: 0
+            bg_color: 0x300442
+            border_width: 1
+            border_color: 0xFF2C94
+            radius: 5
+            indicator:
+              bg_color: 0xFF2C94
+              radius: 3
+
+        - label:
+            x: 12
+            y: 165
+            text: "DISCO VM/CT"
+            text_font: montserrat_14
+            text_color: 0x00FFFF
+        - label:
+            id: r720_storage
+            x: 118
+            y: 168
+            width: 72
+            text: "--"
+            text_font: montserrat_10
+            text_color: 0x9A8FA8
+            long_mode: DOT
+        - label:
+            id: r720_contador
+            x: 190
+            y: 168
+            width: 34
+            text: "-/-"
+            text_font: montserrat_10
+            text_color: 0x9A8FA8
+        - label:
+            id: r720_libre
+            x: 224
+            y: 168
+            width: 92
+            text: "LIBRE: -- GB"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+            text_align: RIGHT
+        - label:
+            id: r720_disco_txt
+            x: 20
+            y: 184
+            width: 280
+            text: "-- / -- GB"
+            text_font: montserrat_14
+            text_color: 0xFFFFFF
+            text_align: CENTER
+        - bar:
+            id: r720_disco_bar
+            x: 12
+            y: 201
+            width: 296
+            height: 10
+            min_value: 0
+            max_value: 100
+            value: 0
+            bg_color: 0x300442
+            border_width: 1
+            border_color: 0x00FFFF
+            radius: 5
+            indicator:
+              bg_color: 0x00FFFF
+              radius: 3
+        - label:
+            id: r720_uptime_txt
+            x: 0
+            y: 213
+            width: 320
+            text: "-- dias -- h -- min encendido"
+            text_font: montserrat_8
+            text_color: 0x9A8FA8
+            text_align: CENTER
+        - label:
+            id: tg_banner_r720
+            x: 8
+            y: 56
+            width: 304
+            height: 128
+            bg_color: 0x000000
+            bg_opa: COVER
+            border_width: 3
+            border_color: 0x00FFFF
+            radius: 12
+            pad_all: 14
+            text: ""
+            text_font: montserrat_20_emoji
+            text_color: 0x00FFFF
+            text_align: CENTER
+            clickable: false
+            hidden: true
+
+    # ------------------------------ PANEL R620 ------------------------------
+    - id: page_r620
+      bg_color: 0x100421
+      pad_all: 0
+      scrollbar_mode: "OFF"
+      widgets:
+        - label:
+            x: 0
+            y: 4
+            width: 320
+            text: "GARCALIA.COM"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+            text_align: CENTER
+        - label:
+            id: r620_fecha
+            x: 12
+            y: 17
+            width: 130
+            text: "--/--/----"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+        - label:
+            id: r620_hora
+            x: 200
+            y: 17
+            width: 108
+            text: "--:--:--"
+            text_font: montserrat_10
+            text_color: 0xFF2C94
+            text_align: RIGHT
+        - obj:
+            x: 10
+            y: 39
+            width: 300
+            height: 1
+            bg_color: 0xBDFF00
+            bg_opa: COVER
+            border_width: 0
+        - obj:
+            x: 10
+            y: 40
+            width: 300
+            height: 1
+            bg_color: 0xFF2C94
+            bg_opa: COVER
+            border_width: 0
+
+        - label:
+            x: 12
+            y: 46
+            text: "PROXMOX 2"
+            text_font: montserrat_14
+            text_color: 0xFFFFFF
+        - label:
+            x: 110
+            y: 46
+            text: "R620"
+            text_font: montserrat_14
+            text_color: 0x9A8FA8
+        - obj:
+            x: 243
+            y: 42
+            width: 68
+            height: 25
+            bg_color: 0x300442
+            border_width: 1
+            border_color: 0xBDFF00
+            radius: 6
+        - label:
+            id: r620_estado
+            x: 243
+            y: 47
+            width: 68
+            text: "ONLINE"
+            text_font: montserrat_8
+            text_color: 0xBDFF00
+            text_align: CENTER
+
+        - label:
+            x: 12
+            y: 70
+            text: "CPU"
+            text_font: montserrat_14
+            text_color: 0xBDFF00
+        - label:
+            id: r620_cpu_txt
+            x: 220
+            y: 70
+            width: 86
+            text: "--.- %"
+            text_font: montserrat_14
+            text_color: 0xFFFFFF
+            text_align: RIGHT
+        - bar:
+            id: r620_cpu_bar
+            x: 12
+            y: 90
+            width: 296
+            height: 10
+            min_value: 0
+            max_value: 100
+            value: 0
+            bg_color: 0x300442
+            border_width: 1
+            border_color: 0xBDFF00
+            radius: 5
+            indicator:
+              bg_color: 0xBDFF00
+              radius: 3
+
+        - label:
+            x: 12
+            y: 109
+            text: "MEMORIA RAM"
+            text_font: montserrat_14
+            text_color: 0xFF2C94
+        - label:
+            id: r620_ram_txt
+            x: 20
+            y: 128
+            width: 280
+            text: "-- / -- GB"
+            text_font: montserrat_14
+            text_color: 0xFFFFFF
+            text_align: CENTER
+        - bar:
+            id: r620_ram_bar
+            x: 12
+            y: 147
+            width: 296
+            height: 10
+            min_value: 0
+            max_value: 100
+            value: 0
+            bg_color: 0x300442
+            border_width: 1
+            border_color: 0xFF2C94
+            radius: 5
+            indicator:
+              bg_color: 0xFF2C94
+              radius: 3
+
+        - label:
+            x: 12
+            y: 165
+            text: "DISCO VM/CT"
+            text_font: montserrat_14
+            text_color: 0x00FFFF
+        - label:
+            id: r620_storage
+            x: 118
+            y: 168
+            width: 72
+            text: "--"
+            text_font: montserrat_10
+            text_color: 0x9A8FA8
+            long_mode: DOT
+        - label:
+            id: r620_contador
+            x: 190
+            y: 168
+            width: 34
+            text: "-/-"
+            text_font: montserrat_10
+            text_color: 0x9A8FA8
+        - label:
+            id: r620_libre
+            x: 224
+            y: 168
+            width: 92
+            text: "LIBRE: -- GB"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+            text_align: RIGHT
+        - label:
+            id: r620_disco_txt
+            x: 20
+            y: 184
+            width: 280
+            text: "-- / -- GB"
+            text_font: montserrat_14
+            text_color: 0xFFFFFF
+            text_align: CENTER
+        - bar:
+            id: r620_disco_bar
+            x: 12
+            y: 201
+            width: 296
+            height: 10
+            min_value: 0
+            max_value: 100
+            value: 0
+            bg_color: 0x300442
+            border_width: 1
+            border_color: 0x00FFFF
+            radius: 5
+            indicator:
+              bg_color: 0x00FFFF
+              radius: 3
+        - label:
+            id: r620_uptime_txt
+            x: 0
+            y: 213
+            width: 320
+            text: "-- dias -- h -- min encendido"
+            text_font: montserrat_8
+            text_color: 0x9A8FA8
+            text_align: CENTER
+        - label:
+            id: tg_banner_r620
+            x: 8
+            y: 56
+            width: 304
+            height: 128
+            bg_color: 0x000000
+            bg_opa: COVER
+            border_width: 3
+            border_color: 0x00FFFF
+            radius: 12
+            pad_all: 14
+            text: ""
+            text_font: montserrat_20_emoji
+            text_color: 0x00FFFF
+            text_align: CENTER
+            clickable: false
+            hidden: true
+
+    # ---------------------------- PAGINA TERMOSTATO --------------------------
+    - id: page_termo
+      bg_color: 0x100421
+      pad_all: 0
+      scrollbar_mode: "OFF"
+      widgets:
+        - label:
+            x: 0
+            y: 4
+            width: 320
+            text: "GARCALIA.COM"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+            text_align: CENTER
+        - obj:
+            x: 10
+            y: 39
+            width: 300
+            height: 1
+            bg_color: 0xBDFF00
+            bg_opa: COVER
+            border_width: 0
+        - obj:
+            x: 10
+            y: 40
+            width: 300
+            height: 1
+            bg_color: 0xFF2C94
+            bg_opa: COVER
+            border_width: 0
+        - label:
+            x: 12
+            y: 46
+            text: "TERMOSTATO SALON"
+            text_font: montserrat_14
+            text_color: 0xFFFFFF
+        - label:
+            id: termo_estado
+            x: 12
+            y: 70
+            text: "--"
+            text_font: montserrat_10
+            text_color: 0x9A8FA8
+        - label:
+            x: 12
+            y: 84
+            text: "EXTERIOR"
+            text_font: montserrat_8
+            text_color: 0x00FFFF
+        - label:
+            id: termo_ambiente_txt
+            x: 150
+            y: 80
+            width: 158
+            text: "--.- C"
+            text_font: montserrat_14
+            text_color: 0x00FFFF
+            text_align: RIGHT
+        - label:
+            x: 12
+            y: 104
+            text: "SALA TERMO"
+            text_font: montserrat_8
+            text_color: 0xBDFF00
+        - label:
+            id: termo_sala_txt
+            x: 150
+            y: 100
+            width: 158
+            text: "--.- C"
+            text_font: montserrat_14
+            text_color: 0xBDFF00
+            text_align: RIGHT
+        - label:
+            x: 12
+            y: 122
+            text: "OBJETIVO"
+            text_font: montserrat_10
+            text_color: 0xFF2C94
+        - label:
+            id: termo_objetivo_txt
+            x: 20
+            y: 140
+            width: 280
+            text: "--.- C"
+            text_font: montserrat_48
+            text_color: 0xFF2C94
+            text_align: CENTER
+        - label:
+            x: 20
+            y: 148
+            width: 38
+            text: "<"
+            text_font: montserrat_20
+            text_color: 0x00FFFF
+            text_align: CENTER
+            clickable: false
+        - label:
+            x: 262
+            y: 148
+            width: 38
+            text: ">"
+            text_font: montserrat_20
+            text_color: 0x00FFFF
+            text_align: CENTER
+            clickable: false
+        - label:
+            id: tg_banner_termo
+            x: 8
+            y: 56
+            width: 304
+            height: 128
+            bg_color: 0x000000
+            bg_opa: COVER
+            border_width: 3
+            border_color: 0x00FFFF
+            radius: 12
+            pad_all: 14
+            text: ""
+            text_font: montserrat_20_emoji
+            text_color: 0x00FFFF
+            text_align: CENTER
+            clickable: false
+            hidden: true
+
+    # ---------------------------- PAGINA TIEMPO ------------------------------
+    # Fuenlabrada directo desde Open-Meteo (sin Home Assistant ni PC).
+    - id: page_tiempo
+      bg_color: 0x100421
+      pad_all: 0
+      scrollbar_mode: "OFF"
+      widgets:
+        - label:
+            x: 0
+            y: 4
+            width: 320
+            text: "GARCALIA.COM"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+            text_align: CENTER
+        - label:
+            x: 0
+            y: 17
+            width: 320
+            text: "FUENLABRADA"
+            text_font: montserrat_14
+            text_color: 0x00FFFF
+            text_align: CENTER
+        - obj:
+            x: 10
+            y: 39
+            width: 300
+            height: 1
+            bg_color: 0xBDFF00
+            bg_opa: COVER
+            border_width: 0
+        - obj:
+            x: 10
+            y: 40
+            width: 300
+            height: 1
+            bg_color: 0xFF2C94
+            bg_opa: COVER
+            border_width: 0
+        - label:
+            id: tiempo_estado
+            x: 0
+            y: 52
+            width: 320
+            text: "CARGANDO"
+            text_font: montserrat_14
+            text_color: 0x00FFFF
+            text_align: CENTER
+        - label:
+            id: tiempo_temp
+            x: 0
+            y: 86
+            width: 320
+            text: "--.- C"
+            text_font: montserrat_48
+            text_color: 0xFF2C94
+            text_align: CENTER
+        - label:
+            x: 0
+            y: 150
+            width: 320
+            text: "TEMPERATURA ACTUAL"
+            text_font: montserrat_8
+            text_color: 0x9A8FA8
+            text_align: CENTER
+        - label:
+            id: tiempo_detalle
+            x: 0
+            y: 170
+            width: 320
+            text: "--"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+            text_align: CENTER
+        - label:
+            id: tiempo_hora
+            x: 0
+            y: 205
+            width: 320
+            text: "ACTUALIZADO --:--"
+            text_font: montserrat_8
+            text_color: 0x9A8FA8
+            text_align: CENTER
+        - label:
+            id: tg_banner_tiempo
+            x: 8
+            y: 56
+            width: 304
+            height: 128
+            bg_color: 0x000000
+            bg_opa: COVER
+            border_width: 3
+            border_color: 0x00FFFF
+            radius: 12
+            pad_all: 14
+            text: ""
+            text_font: montserrat_20_emoji
+            text_color: 0x00FFFF
+            text_align: CENTER
+            clickable: false
+            hidden: true
+
+    # ---------------------------- GRAFICAS P1 --------------------------------
+    # Curvas de 24 h (48 muestras de 30 min) leidas directamente del R720xd.
+    - id: page_graficas_1
+      bg_color: 0x100421
+      pad_all: 0
+      scrollbar_mode: "OFF"
+      widgets:
+        - label:
+            x: 0
+            y: 4
+            width: 320
+            text: "GARCALIA.COM"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+            text_align: CENTER
+        - label:
+            x: 0
+            y: 17
+            width: 320
+            text: "PROXMOX 1  R720xd  GRAFICAS 24H"
+            text_font: montserrat_10
+            text_color: 0x00FFFF
+            text_align: CENTER
+        - obj:
+            x: 10
+            y: 39
+            width: 300
+            height: 1
+            bg_color: 0xBDFF00
+            bg_opa: COVER
+            border_width: 0
+        - obj:
+            x: 10
+            y: 40
+            width: 300
+            height: 1
+            bg_color: 0xFF2C94
+            bg_opa: COVER
+            border_width: 0
+        - label:
+            id: g1_status
+            x: 220
+            y: 45
+            width: 90
+            text: "RRD --/--"
+            text_font: montserrat_8
+            text_color: 0xBDFF00
+            text_align: RIGHT
+
+        - label:
+            x: 12
+            y: 46
+            text: "CPU %"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+        - label:
+            id: g1_cpu_txt
+            x: 100
+            y: 46
+            width: 110
+            text: "--"
+            text_font: montserrat_10
+            text_color: 0xFFFFFF
+            text_align: RIGHT
+        - obj:
+            x: 12
+            y: 60
+            width: 296
+            height: 28
+            bg_color: 0x180728
+            bg_opa: COVER
+            border_width: 1
+            border_color: 0x300442
+            radius: 3
+        - line:
+            id: g1_cpu
+            x: 12
+            y: 61
+            points:
+              - x: 0
+                y: 26
+              - x: 296
+                y: 26
+            line_color: 0xBDFF00
+            line_width: 2
+            line_rounded: true
+        - line:
+            id: g1_load
+            x: 12
+            y: 61
+            points:
+              - x: 0
+                y: 26
+              - x: 296
+                y: 26
+            line_color: 0xFF2C94
+            line_width: 1
+            line_rounded: true
+
+        - label:
+            x: 12
+            y: 92
+            text: "RAM GB"
+            text_font: montserrat_10
+            text_color: 0xFF2C94
+        - label:
+            id: g1_ram_txt
+            x: 100
+            y: 92
+            width: 208
+            text: "--"
+            text_font: montserrat_10
+            text_color: 0xFFFFFF
+            text_align: RIGHT
+        - obj:
+            x: 12
+            y: 106
+            width: 296
+            height: 28
+            bg_color: 0x180728
+            bg_opa: COVER
+            border_width: 1
+            border_color: 0x300442
+            radius: 3
+        - line:
+            id: g1_ram
+            x: 12
+            y: 107
+            points:
+              - x: 0
+                y: 26
+              - x: 296
+                y: 26
+            line_color: 0xFF2C94
+            line_width: 2
+            line_rounded: true
+
+        - label:
+            x: 12
+            y: 138
+            text: "RED 24H"
+            text_font: montserrat_10
+            text_color: 0x00FFFF
+        - label:
+            id: g1_net_txt
+            x: 100
+            y: 138
+            width: 208
+            text: "--"
+            text_font: montserrat_10
+            text_color: 0xFFFFFF
+            text_align: RIGHT
+        - obj:
+            x: 12
+            y: 152
+            width: 296
+            height: 28
+            bg_color: 0x180728
+            bg_opa: COVER
+            border_width: 1
+            border_color: 0x300442
+            radius: 3
+        - line:
+            id: g1_netin
+            x: 12
+            y: 153
+            points:
+              - x: 0
+                y: 26
+              - x: 296
+                y: 26
+            line_color: 0x00FFFF
+            line_width: 2
+            line_rounded: true
+        - line:
+            id: g1_netout
+            x: 12
+            y: 153
+            points:
+              - x: 0
+                y: 26
+              - x: 296
+                y: 26
+            line_color: 0xBDFF00
+            line_width: 1
+            line_rounded: true
+
+        - label:
+            x: 12
+            y: 184
+            text: "DISCO"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+        - label:
+            id: g1_disk_txt
+            x: 100
+            y: 184
+            width: 208
+            text: "--"
+            text_font: montserrat_10
+            text_color: 0xFFFFFF
+            text_align: RIGHT
+        - obj:
+            x: 12
+            y: 198
+            width: 296
+            height: 28
+            bg_color: 0x180728
+            bg_opa: COVER
+            border_width: 1
+            border_color: 0x300442
+            radius: 3
+        - line:
+            id: g1_disk
+            x: 12
+            y: 199
+            points:
+              - x: 0
+                y: 26
+              - x: 296
+                y: 26
+            line_color: 0xBDFF00
+            line_width: 2
+            line_rounded: true
+        - label:
+            id: g1_footer
+            x: 0
+            y: 230
+            width: 320
+            text: "DATOS DIRECTOS PROXMOX"
+            text_font: montserrat_8
+            text_color: 0x9A8FA8
+            text_align: CENTER
+        - label:
+            id: tg_banner_g1
+            x: 8
+            y: 56
+            width: 304
+            height: 128
+            bg_color: 0x000000
+            bg_opa: COVER
+            border_width: 3
+            border_color: 0x00FFFF
+            radius: 12
+            pad_all: 14
+            text: ""
+            text_font: montserrat_20_emoji
+            text_color: 0x00FFFF
+            text_align: CENTER
+            clickable: false
+            hidden: true
+
+    # ---------------------------- GRAFICAS P2 --------------------------------
+    - id: page_graficas_2
+      bg_color: 0x100421
+      pad_all: 0
+      scrollbar_mode: "OFF"
+      widgets:
+        - label:
+            x: 0
+            y: 4
+            width: 320
+            text: "GARCALIA.COM"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+            text_align: CENTER
+        - label:
+            x: 0
+            y: 17
+            width: 320
+            text: "PROXMOX 2  R620  GRAFICAS 24H"
+            text_font: montserrat_10
+            text_color: 0x00FFFF
+            text_align: CENTER
+        - obj:
+            x: 10
+            y: 39
+            width: 300
+            height: 1
+            bg_color: 0xBDFF00
+            bg_opa: COVER
+            border_width: 0
+        - obj:
+            x: 10
+            y: 40
+            width: 300
+            height: 1
+            bg_color: 0xFF2C94
+            bg_opa: COVER
+            border_width: 0
+        - label:
+            id: g2_status
+            x: 220
+            y: 45
+            width: 90
+            text: "RRD --/--"
+            text_font: montserrat_8
+            text_color: 0xBDFF00
+            text_align: RIGHT
+
+        - label:
+            x: 12
+            y: 46
+            text: "CPU %"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+        - label:
+            id: g2_cpu_txt
+            x: 100
+            y: 46
+            width: 110
+            text: "--"
+            text_font: montserrat_10
+            text_color: 0xFFFFFF
+            text_align: RIGHT
+        - obj:
+            x: 12
+            y: 60
+            width: 296
+            height: 28
+            bg_color: 0x180728
+            bg_opa: COVER
+            border_width: 1
+            border_color: 0x300442
+            radius: 3
+        - line:
+            id: g2_cpu
+            x: 12
+            y: 61
+            points:
+              - x: 0
+                y: 26
+              - x: 296
+                y: 26
+            line_color: 0xBDFF00
+            line_width: 2
+            line_rounded: true
+        - line:
+            id: g2_load
+            x: 12
+            y: 61
+            points:
+              - x: 0
+                y: 26
+              - x: 296
+                y: 26
+            line_color: 0xFF2C94
+            line_width: 1
+            line_rounded: true
+
+        - label:
+            x: 12
+            y: 92
+            text: "RAM GB"
+            text_font: montserrat_10
+            text_color: 0xFF2C94
+        - label:
+            id: g2_ram_txt
+            x: 100
+            y: 92
+            width: 208
+            text: "--"
+            text_font: montserrat_10
+            text_color: 0xFFFFFF
+            text_align: RIGHT
+        - obj:
+            x: 12
+            y: 106
+            width: 296
+            height: 28
+            bg_color: 0x180728
+            bg_opa: COVER
+            border_width: 1
+            border_color: 0x300442
+            radius: 3
+        - line:
+            id: g2_ram
+            x: 12
+            y: 107
+            points:
+              - x: 0
+                y: 26
+              - x: 296
+                y: 26
+            line_color: 0xFF2C94
+            line_width: 2
+            line_rounded: true
+
+        - label:
+            x: 12
+            y: 138
+            text: "RED 24H"
+            text_font: montserrat_10
+            text_color: 0x00FFFF
+        - label:
+            id: g2_net_txt
+            x: 100
+            y: 138
+            width: 208
+            text: "--"
+            text_font: montserrat_10
+            text_color: 0xFFFFFF
+            text_align: RIGHT
+        - obj:
+            x: 12
+            y: 152
+            width: 296
+            height: 28
+            bg_color: 0x180728
+            bg_opa: COVER
+            border_width: 1
+            border_color: 0x300442
+            radius: 3
+        - line:
+            id: g2_netin
+            x: 12
+            y: 153
+            points:
+              - x: 0
+                y: 26
+              - x: 296
+                y: 26
+            line_color: 0x00FFFF
+            line_width: 2
+            line_rounded: true
+        - line:
+            id: g2_netout
+            x: 12
+            y: 153
+            points:
+              - x: 0
+                y: 26
+              - x: 296
+                y: 26
+            line_color: 0xBDFF00
+            line_width: 1
+            line_rounded: true
+
+        - label:
+            x: 12
+            y: 184
+            text: "DISCO"
+            text_font: montserrat_10
+            text_color: 0xBDFF00
+        - label:
+            id: g2_disk_txt
+            x: 100
+            y: 184
+            width: 208
+            text: "--"
+            text_font: montserrat_10
+            text_color: 0xFFFFFF
+            text_align: RIGHT
+        - obj:
+            x: 12
+            y: 198
+            width: 296
+            height: 28
+            bg_color: 0x180728
+            bg_opa: COVER
+            border_width: 1
+            border_color: 0x300442
+            radius: 3
+        - line:
+            id: g2_disk
+            x: 12
+            y: 199
+            points:
+              - x: 0
+                y: 26
+              - x: 296
+                y: 26
+            line_color: 0xBDFF00
+            line_width: 2
+            line_rounded: true
+        - label:
+            id: g2_footer
+            x: 0
+            y: 230
+            width: 320
+            text: "DATOS DIRECTOS PROXMOX"
+            text_font: montserrat_8
+            text_color: 0x9A8FA8
+            text_align: CENTER
+        - label:
+            id: tg_banner_g2
+            x: 8
+            y: 56
+            width: 304
+            height: 128
+            bg_color: 0x000000
+            bg_opa: COVER
+            border_width: 3
+            border_color: 0x00FFFF
+            radius: 12
+            pad_all: 14
+            text: ""
+            text_font: montserrat_20_emoji
+            text_color: 0x00FFFF
+            text_align: CENTER
+            clickable: false
+            hidden: true
+
+# -----------------------------------------------------------------------------
+# Storages del R720xd directamente desde Proxmox. El CYD mantiene su propio
+# slot y consulta el detalle del storage activo sin pasar por Home Assistant.
+# -----------------------------------------------------------------------------
+script:
+  - id: fetch_r720_storage
+    then:
+      - http_request.get:
+          url: "https://192.168.1.5:8006/api2/json/nodes/R720xd/storage"
+          request_headers:
+            Authorization: !secret proxmox_auth_header_1
+          capture_response: true
+          max_response_buffer_size: 6kB
+          timeout: 25s
+          on_response:
+            then:
+              - lambda: |-
+                  std::vector<std::string> names;
+                  bool ok = json::parse_json(body, [&](JsonObject root) {
+                    JsonArray data = root["data"].as<JsonArray>();
+                    for (JsonObject item : data) {
+                      const char *content = item["content"] | "";
+                      const char *name = item["storage"] | "";
+                      if (name[0] == 0 || strstr(content, "images") == nullptr)
+                        continue;
+                      names.push_back(name);
+                    }
+                    return true;
+                  });
+                  // Proxmox no garantiza el orden de /storage: ordenamos para
+                  // que el slot 1 siempre sea el mismo storage tras un refresco.
+                  std::sort(names.begin(), names.end());
+                  std::string ids;
+                  for (size_t i = 0; i < names.size(); i++) {
+                    if (i > 0)
+                      ids += ",";
+                    ids += names[i];
+                  }
+                  if (!ok || ids.empty()) {
+                    ESP_LOGW("storage", "R720 lista de storages no valida");
+                    return;
+                  }
+                  id(d_r720_storage_ids) = ids;
+                  int n = storage_count(ids);
+                  id(d_r720_disk_count) = n;
+                  id(d_r720_slot) = fmodf(id(d_r720_slot), (float) n);
+                  ESP_LOGI("storage", "R720 storages %d: %s (slot %d)",
+                           n, ids.c_str(), (int) id(d_r720_slot) + 1);
+              - script.execute: fetch_r720_storage_detail
+          on_error:
+            then:
+              - logger.log: "PROXMOX1: error al consultar /storage"
+
+  - id: fetch_r720_storage_detail
+    then:
+      - http_request.get:
+          url: !lambda |-
+            std::string sid = storage_id_at(id(d_r720_storage_ids), (int) id(d_r720_slot));
+            return "https://192.168.1.5:8006/api2/json/nodes/R720xd/storage/" + sid + "/status";
+          request_headers:
+            Authorization: !secret proxmox_auth_header_1
+          capture_response: true
+          max_response_buffer_size: 3kB
+          timeout: 25s
+          on_response:
+            then:
+              - lambda: |-
+                  bool ok = json::parse_json(body, [](JsonObject root) {
+                    JsonObject d = root["data"].as<JsonObject>();
+                    id(d_r720_disk_used) = d["used"] | 0.0f;
+                    id(d_r720_disk_total) = d["total"] | 0.0f;
+                    return true;
+                  });
+                  if (!ok)
+                    ESP_LOGW("storage", "R720 detalle de storage no valido");
+                  else
+                    ESP_LOGI("storage", "R720 %s: %.0f/%.0f GB",
+                             storage_id_at(id(d_r720_storage_ids), (int) id(d_r720_slot)).c_str(),
+                             id(d_r720_disk_used) / 1073741824.0f,
+                             id(d_r720_disk_total) / 1073741824.0f);
+          on_error:
+            then:
+              - logger.log: "PROXMOX1: error al consultar /storage/{id}/status"
+
+# -----------------------------------------------------------------------------
+# Refresco de etiquetas y barras (LVGL no actualiza textos lambda solo).
+# -----------------------------------------------------------------------------
+interval:
+  - interval: 1s
+    then:
+      # Reloj: solo se actualiza la pagina visible. Cada update de una fuente
+      # grande reserva buffers de glifo; actualizar las 6 paginas cada segundo
+      # fragmentaba el heap y la hora dejaba de dibujarse.
+      - if:
+          condition:
+            lvgl.page.is_showing: page_inicio
+          then:
+            - lvgl.label.update:
+                id: ini_fecha
+                text:
+                  time_format: "%d/%m/%Y"
+                  time: reloj
+            - lvgl.label.update:
+                id: ini_hora
+                text:
+                  time_format: "%H:%M:%S"
+                  time: reloj
+      - if:
+          condition:
+            lvgl.page.is_showing: page_r720
+          then:
+            - lvgl.label.update:
+                id: r720_fecha
+                text:
+                  time_format: "%d/%m/%Y"
+                  time: reloj
+            - lvgl.label.update:
+                id: r720_hora
+                text:
+                  time_format: "%H:%M:%S"
+                  time: reloj
+      - if:
+          condition:
+            lvgl.page.is_showing: page_r620
+          then:
+            - lvgl.label.update:
+                id: r620_fecha
+                text:
+                  time_format: "%d/%m/%Y"
+                  time: reloj
+            - lvgl.label.update:
+                id: r620_hora
+                text:
+                  time_format: "%H:%M:%S"
+                  time: reloj
+
+      # Telegram: recuadro temporal con el mensaje en la pagina visible.
+      - lambda: 'id(tg_activo) = (id(tg_hasta) > millis()) && !id(tg_texto).empty();'
+      - if:
+          condition:
+            lambda: 'return id(tg_activo) && !id(tg_visible);'
+          then:
+            - lambda: 'id(tg_visible) = true;'
+            - lvgl.widget.show:
+                - id: tg_banner_ini
+                - id: tg_banner_r720
+                - id: tg_banner_r620
+                - id: tg_banner_termo
+                - id: tg_banner_g1
+                - id: tg_banner_g2
+                - id: tg_banner_tiempo
+      - if:
+          condition:
+            lambda: 'return !id(tg_activo) && id(tg_visible);'
+          then:
+            - lambda: |-
+                id(tg_visible) = false;
+                id(tg_texto) = "";
+            - lvgl.widget.hide:
+                - id: tg_banner_ini
+                - id: tg_banner_r720
+                - id: tg_banner_r620
+                - id: tg_banner_termo
+                - id: tg_banner_g1
+                - id: tg_banner_g2
+                - id: tg_banner_tiempo
+      - if:
+          condition:
+            lambda: 'return id(tg_activo);'
+          then:
+            - lvgl.label.update:
+                id: tg_banner_ini
+                text: !lambda 'return id(tg_texto);'
+            - lvgl.label.update:
+                id: tg_banner_r720
+                text: !lambda 'return id(tg_texto);'
+            - lvgl.label.update:
+                id: tg_banner_r620
+                text: !lambda 'return id(tg_texto);'
+            - lvgl.label.update:
+                id: tg_banner_termo
+                text: !lambda 'return id(tg_texto);'
+            - lvgl.label.update:
+                id: tg_banner_g1
+                text: !lambda 'return id(tg_texto);'
+            - lvgl.label.update:
+                id: tg_banner_g2
+                text: !lambda 'return id(tg_texto);'
+            - lvgl.label.update:
+                id: tg_banner_tiempo
+                text: !lambda 'return id(tg_texto);'
+
+      - if:
+          condition:
+            lvgl.page.is_showing: page_r720
+          then:
+            # R720xd
+            - lvgl.label.update:
+                id: r720_estado
+                text: !lambda |-
+                  return id(r720_cpu).state >= 0 ? std::string("ONLINE") : std::string("OFFLINE");
+            - lvgl.label.update:
+                id: r720_cpu_txt
+                text: !lambda |-
+                  return std::to_string((int) id(r720_cpu).state) + "%";
+            - lvgl.bar.update:
+                id: r720_cpu_bar
+                value: !lambda 'return (int) id(r720_cpu).state;'
+            - lvgl.label.update:
+                id: r720_ram_txt
+                text: !lambda |-
+                  // Concatenacion explicita: evita cualquier problema de %% en snprintf.
+                  float u = id(r720_mem_used).state / 1073741824.0f;
+                  float t = id(r720_mem_total).state / 1073741824.0f;
+                  int p = t > 0 ? (int) ((u / t) * 100.0f) : 0;
+                  return std::string("RAM ") + std::to_string((int) u) + "/" + std::to_string((int) t) + "GB " + std::to_string(p) + "%";
+            - lvgl.bar.update:
+                id: r720_ram_bar
+                value: !lambda |-
+                  float t = id(r720_mem_total).state;
+                  return t > 0 ? (int) (id(r720_mem_used).state * 100 / t) : 0;
+            - lvgl.label.update:
+                id: r720_storage
+                text: !lambda 'return id(r720_storage_id).state;'
+            - lvgl.label.update:
+                id: r720_contador
+                text: !lambda |-
+                  char b[24];
+                  snprintf(b, sizeof(b), "%d/%d", (int) id(d_r720_slot) + 1,
+                           (int) id(d_r720_disk_count));
+                  return std::string(b);
+            - lvgl.label.update:
+                id: r720_libre
+                text: !lambda |-
+                  float libre = (id(d_r720_disk_total) - id(d_r720_disk_used)) / 1073741824.0f;
+                  if (libre < 0) libre = 0;
+                  return std::string("LIBRE: ") + std::to_string((int) libre) + "GB";
+            - lvgl.label.update:
+                id: r720_disco_txt
+                text: !lambda |-
+                  float u = id(d_r720_disk_used) / 1073741824.0f;
+                  float t = id(d_r720_disk_total) / 1073741824.0f;
+                  int p = t > 0 ? (int) ((u / t) * 100.0f) : 0;
+                  return std::string("DISK ") + std::to_string((int) u) + "/" + std::to_string((int) t) + "GB " + std::to_string(p) + "%";
+            - lvgl.bar.update:
+                id: r720_disco_bar
+                value: !lambda |-
+                  float t = id(d_r720_disk_total);
+                  return t > 0 ? (int) (id(d_r720_disk_used) * 100 / t) : 0;
+            - lvgl.label.update:
+                id: r720_uptime_txt
+                text: !lambda |-
+                  char b[48];
+                  long s = (long) id(r720_uptime).state;
+                  snprintf(b, sizeof(b), "%lu dias  %02lu h  %02lu min encendido",
+                           s / 86400, (s % 86400) / 3600, (s % 3600) / 60);
+                  return std::string(b);
+
+      - if:
+          condition:
+            lvgl.page.is_showing: page_r620
+          then:
+            # R620
+            - lvgl.label.update:
+                id: r620_estado
+                text: !lambda |-
+                  return id(r620_cpu).state >= 0 ? std::string("ONLINE") : std::string("OFFLINE");
+            - lvgl.label.update:
+                id: r620_cpu_txt
+                text: !lambda |-
+                  return std::to_string((int) id(r620_cpu).state) + "%";
+            - lvgl.bar.update:
+                id: r620_cpu_bar
+                value: !lambda 'return (int) id(r620_cpu).state;'
+            - lvgl.label.update:
+                id: r620_ram_txt
+                text: !lambda |-
+                  float u = id(r620_mem_used).state / 1073741824.0f;
+                  float t = id(r620_mem_total).state / 1073741824.0f;
+                  int p = t > 0 ? (int) ((u / t) * 100.0f) : 0;
+                  return std::string("RAM ") + std::to_string((int) u) + "/" + std::to_string((int) t) + "GB " + std::to_string(p) + "%";
+            - lvgl.bar.update:
+                id: r620_ram_bar
+                value: !lambda |-
+                  float t = id(r620_mem_total).state;
+                  return t > 0 ? (int) (id(r620_mem_used).state * 100 / t) : 0;
+            - lvgl.label.update:
+                id: r620_storage
+                text: !lambda |-
+                  std::string s = id(r620_storage_id).state;
+                  if (s.empty() || s == "none" || s == "unavailable" || s == "unknown")
+                    return std::string("ROOTFS");
+                  return s;
+            - lvgl.label.update:
+                id: r620_contador
+                text: !lambda |-
+                  if ((int) id(d_r620_disk_count) <= 0)
+                    return std::string("ROOT");
+                  char b[24];
+                  snprintf(b, sizeof(b), "%d/%d", (int) id(d_r620_slot) + 1, (int) id(d_r620_disk_count));
+                  return std::string(b);
+            - lvgl.label.update:
+                id: r620_libre
+                text: !lambda |-
+                  float libre = (id(d_r620_disk_total) - id(d_r620_disk_used)) / 1073741824.0f;
+                  if (libre < 0) libre = 0;
+                  return std::string("LIBRE: ") + std::to_string((int) libre) + "GB";
+            - lvgl.label.update:
+                id: r620_disco_txt
+                text: !lambda |-
+                  float u = id(d_r620_disk_used) / 1073741824.0f;
+                  float t = id(d_r620_disk_total) / 1073741824.0f;
+                  int p = t > 0 ? (int) ((u / t) * 100.0f) : 0;
+                  if (t <= 0) return std::string("SIN DISCOS");
+                  return std::string("DISK ") + std::to_string((int) u) + "/" + std::to_string((int) t) + "GB " + std::to_string(p) + "%";
+            - lvgl.bar.update:
+                id: r620_disco_bar
+                value: !lambda |-
+                  float t = id(d_r620_disk_total);
+                  return t > 0 ? (int) (id(d_r620_disk_used) * 100 / t) : 0;
+            - lvgl.label.update:
+                id: r620_uptime_txt
+                text: !lambda |-
+                  char b[48];
+                  long s = (long) id(r620_uptime).state;
+                  snprintf(b, sizeof(b), "%lu dias  %02lu h  %02lu min encendido",
+                           s / 86400, (s % 86400) / 3600, (s % 3600) / 60);
+                  return std::string(b);
+
+      - if:
+          condition:
+            lvgl.page.is_showing: page_termo
+          then:
+            # Termostato
+            - lvgl.label.update:
+                id: termo_estado
+                text: !lambda |-
+                  std::string m = id(termo_modo).state;
+                  if (m.empty()) return std::string("MODO --");
+                  for (auto &c : m) c = toupper((unsigned char) c);
+                  return std::string("MODO ") + m;
+            - lvgl.label.update:
+                id: termo_ambiente_txt
+                text: !lambda |-
+                  char b[16];
+                  snprintf(b, sizeof(b), "%.1f C", id(termo_ambiente).state);
+                  return std::string(b);
+            - lvgl.label.update:
+                id: termo_sala_txt
+                text: !lambda |-
+                  char b[16];
+                  snprintf(b, sizeof(b), "%.1f C", id(termo_sala).state);
+                  return std::string(b);
+            - lvgl.label.update:
+                id: termo_objetivo_txt
+                text: !lambda |-
+                  char b[16];
+                  snprintf(b, sizeof(b), "%.1f C", id(termo_objetivo).state);
+                  return std::string(b);
+
+      - if:
+          condition:
+            lvgl.page.is_showing: page_tiempo
+          then:
+            - lvgl.label.update:
+                id: tiempo_temp
+                text: !lambda |-
+                  if (id(w_temp) < -900)
+                    return std::string("--.- C");
+                  char b[16];
+                  snprintf(b, sizeof(b), "%.1f C", id(w_temp));
+                  return std::string(b);
+            - lvgl.label.update:
+                id: tiempo_estado
+                text: !lambda |-
+                  int c = id(w_code);
+                  if (c == -999)
+                    return std::string("CARGANDO");
+                  switch (c) {
+                    case 0:  return std::string("DESPEJADO");
+                    case 1:  return std::string("POCO NUBOSO");
+                    case 2:  return std::string("PARCIALMENTE NUBLADO");
+                    case 3:  return std::string("NUBLADO");
+                    case 45:
+                    case 48: return std::string("NIEBLA");
+                    case 51:
+                    case 53:
+                    case 55: return std::string("LLOVIZNA");
+                    case 56:
+                    case 57: return std::string("LLOVIZNA HELADA");
+                    case 61:
+                    case 63:
+                    case 65: return std::string("LLUVIA");
+                    case 66:
+                    case 67: return std::string("LLUVIA HELADA");
+                    case 71:
+                    case 73:
+                    case 75: return std::string("NIEVE");
+                    case 77: return std::string("GRANOS DE NIEVE");
+                    case 80:
+                    case 81:
+                    case 82: return std::string("CHUBASCOS");
+                    case 85:
+                    case 86: return std::string("CHUBASCOS DE NIEVE");
+                    case 95: return std::string("TORMENTA");
+                    case 96:
+                    case 99: return std::string("TORMENTA CON GRANIZO");
+                    default: return std::string("SIN DATOS");
+                  }
+            - lvgl.label.update:
+                id: tiempo_detalle
+                text: !lambda |-
+                  if (id(w_temp) < -900)
+                    return std::string("--");
+                  char b[64];
+                  snprintf(b, sizeof(b), "SENSACION %.1f C   HUM %d%%",
+                           id(w_apar), id(w_hum));
+                  return std::string(b);
+            - lvgl.label.update:
+                id: tiempo_hora
+                text: !lambda |-
+                  if (id(w_hora).empty())
+                    return std::string("ACTUALIZADO --:--");
+                  return std::string("ACTUALIZADO ") + id(w_hora);
+
+      # Graficas: solo se refresca la pagina visible. Actualizar 12 lineas y
+      # 10 etiquetas por segundo aunque estuvieran ocultas llenaba el heap de
+      # buffers de glifo y la hora dejaba de dibujarse.
+      - if:
+          condition:
+            lvgl.page.is_showing: page_graficas_1
+          then:
+            - lambda: |-
+                rrd_update_line(id(g1_cpu)->obj, rrd_r720, RRD_CPU, 0, 296.0f, 26.0f);
+                rrd_update_line(id(g1_load)->obj, rrd_r720, RRD_LOAD, 1, 296.0f, 26.0f);
+                rrd_update_line(id(g1_ram)->obj, rrd_r720, RRD_MEM, 2, 296.0f, 26.0f);
+                rrd_update_line(id(g1_netin)->obj, rrd_r720, RRD_NETIN, 3, 296.0f, 26.0f);
+                rrd_update_line(id(g1_netout)->obj, rrd_r720, RRD_NETOUT, 4, 296.0f, 26.0f);
+                rrd_update_line(id(g1_disk)->obj, rrd_r720, RRD_DISK, 5, 296.0f, 26.0f);
+            - lvgl.label.update:
+                id: g1_status
+                text: !lambda 'return rrd_status_text(rrd_r720);'
+            - lvgl.label.update:
+                id: g1_cpu_txt
+                text: !lambda 'return rrd_cpu_text(rrd_r720);'
+            - lvgl.label.update:
+                id: g1_ram_txt
+                text: !lambda 'return rrd_mem_text(rrd_r720);'
+            - lvgl.label.update:
+                id: g1_net_txt
+                text: !lambda 'return rrd_net_text(rrd_r720);'
+            - lvgl.label.update:
+                id: g1_disk_txt
+                text: !lambda 'return rrd_disk_text(rrd_r720);'
+      - if:
+          condition:
+            lvgl.page.is_showing: page_graficas_2
+          then:
+            - lambda: |-
+                rrd_update_line(id(g2_cpu)->obj, rrd_r620, RRD_CPU, 6, 296.0f, 26.0f);
+                rrd_update_line(id(g2_load)->obj, rrd_r620, RRD_LOAD, 7, 296.0f, 26.0f);
+                rrd_update_line(id(g2_ram)->obj, rrd_r620, RRD_MEM, 8, 296.0f, 26.0f);
+                rrd_update_line(id(g2_netin)->obj, rrd_r620, RRD_NETIN, 9, 296.0f, 26.0f);
+                rrd_update_line(id(g2_netout)->obj, rrd_r620, RRD_NETOUT, 10, 296.0f, 26.0f);
+                rrd_update_line(id(g2_disk)->obj, rrd_r620, RRD_DISK, 11, 296.0f, 26.0f);
+            - lvgl.label.update:
+                id: g2_status
+                text: !lambda 'return rrd_status_text(rrd_r620);'
+            - lvgl.label.update:
+                id: g2_cpu_txt
+                text: !lambda 'return rrd_cpu_text(rrd_r620);'
+            - lvgl.label.update:
+                id: g2_ram_txt
+                text: !lambda 'return rrd_mem_text(rrd_r620);'
+            - lvgl.label.update:
+                id: g2_net_txt
+                text: !lambda 'return rrd_net_text(rrd_r620);'
+            - lvgl.label.update:
+                id: g2_disk_txt
+                text: !lambda 'return rrd_disk_text(rrd_r620);'
+
+  # ---------------------------------------------------------------------------
+  # Consulta directa a Proxmox. /status para los valores actuales y /rrddata
+  # en streaming para las curvas de 24 h. Se refresca cada 5 minutos.
+  # ---------------------------------------------------------------------------
+  # Lista de storages del R720xd y detalle del slot activo.
+  - interval: 1min
+    startup_delay: 12s
+    then:
+      - script.execute: fetch_r720_storage
+
+  - interval: 5min
+    # Escalonado respecto a la lista de storages (12 s) para no pedir dos
+    # buffers grandes a la vez al arrancar.
+    startup_delay: 20s
+    then:
+      - http_request.get:
+          url: "https://192.168.1.5:8006/api2/json/nodes/R720xd/status"
+          request_headers:
+            Authorization: !secret proxmox_auth_header_1
+          capture_response: true
+          max_response_buffer_size: 3kB
+          timeout: 25s
+          on_response:
+            then:
+              - lambda: |-
+                  bool ok = json::parse_json(body, [](JsonObject root) {
+                    JsonObject d = root["data"].as<JsonObject>();
+                    JsonObject mem = d["memory"].as<JsonObject>();
+                    // Proxmox devuelve CPU como fraccion (0.152 = 15,2%).
+                    id(d_r720_cpu) = (d["cpu"] | 0.0f) * 100.0f;
+                    id(d_r720_uptime) = d["uptime"] | 0.0f;
+                    id(d_r720_mem_used) = mem["used"] | 0.0f;
+                    id(d_r720_mem_total) = mem["total"] | 0.0f;
+                    // El disco del R720 lo gestiona fetch_r720_storage:
+                    // /status solo trae el rootfs, no el storage activo.
+                    return true;
+                  });
+                  if (!ok)
+                    ESP_LOGW("rrd", "R720 status JSON no valido");
+          on_error:
+            then:
+              - logger.log: "PROXMOX1: error al consultar /status"
+
+      - http_request.get:
+          url: "https://192.168.2.205:8006/api2/json/nodes/R620/status"
+          request_headers:
+            Authorization: !secret proxmox_auth_header_2
+          capture_response: true
+          max_response_buffer_size: 3kB
+          timeout: 25s
+          on_response:
+            then:
+              - lambda: |-
+                  bool ok = json::parse_json(body, [](JsonObject root) {
+                    JsonObject d = root["data"].as<JsonObject>();
+                    JsonObject mem = d["memory"].as<JsonObject>();
+                    JsonObject fs = d["rootfs"].as<JsonObject>();
+                    // Proxmox devuelve CPU como fraccion (0.152 = 15,2%).
+                    id(d_r620_cpu) = (d["cpu"] | 0.0f) * 100.0f;
+                    id(d_r620_uptime) = d["uptime"] | 0.0f;
+                    id(d_r620_mem_used) = mem["used"] | 0.0f;
+                    id(d_r620_mem_total) = mem["total"] | 0.0f;
+                    id(d_r620_disk_used) = fs["used"] | 0.0f;
+                    id(d_r620_disk_total) = fs["total"] | 0.0f;
+                    id(d_r620_disk_count) = 1;
+                    id(d_r620_slot) = 0;
+                    return true;
+                  });
+                  if (!ok)
+                    ESP_LOGW("rrd", "R620 status JSON no valido");
+          on_error:
+            then:
+              - logger.log: "PROXMOX2: error al consultar /status"
+
+      - logger.log:
+          format: "DEBUG CPU: R720=%.1f%% R620=%.1f%%"
+          args: [id(d_r720_cpu), id(d_r620_cpu)]
+      - http_request.get:
+          url: "https://192.168.1.5:8006/api2/json/nodes/R720xd/rrddata?timeframe=week&cf=AVERAGE"
+          request_headers:
+            Authorization: !secret proxmox_auth_header_1
+            Accept-Encoding: identity
+          timeout: 25s
+          on_response:
+            then:
+              - lambda: |-
+                  RrdSeries tmp;
+                  RrdJsonParser parser;
+                  if (!parser.begin(tmp)) {
+                    ESP_LOGW("rrd", "R720: no se pudo iniciar inflate");
+                    return;
+                  }
+                  uint8_t buf[1024];
+                  bool error = false;
+                  size_t total = 0;
+                  // Proxmox no envia Content-Length: hay que leer hasta que
+                  // la conexion se cierra, no fiarse de is_read_complete().
+                  for (;;) {
+                    int n = response->read(buf, sizeof(buf));
+                    if (n > 0) {
+                      total += (size_t) n;
+                      parser.feed(buf, (size_t) n);
+                      continue;
+                    }
+                    if (n == 0 && response->is_read_complete())
+                      break;
+                    error = true;
+                    break;
+                  }
+                  if (!error && parser.finish()) {
+                    rrd_r720 = tmp;
+                    ESP_LOGI("rrd", "R720 rrddata: %d muestras (%u bytes)", (int) rrd_r720.count, (unsigned) total);
+                  } else {
+                    ESP_LOGW("rrd", "R720 rrddata no valido (%u bytes)", (unsigned) total);
+                  }
+          on_error:
+            then:
+              - logger.log: "PROXMOX1: error al consultar /rrddata"
+
+      - http_request.get:
+          url: "https://192.168.2.205:8006/api2/json/nodes/R620/rrddata?timeframe=week&cf=AVERAGE"
+          request_headers:
+            Authorization: !secret proxmox_auth_header_2
+            Accept-Encoding: identity
+          timeout: 25s
+          on_response:
+            then:
+              - lambda: |-
+                  RrdSeries tmp;
+                  RrdJsonParser parser;
+                  if (!parser.begin(tmp)) {
+                    ESP_LOGW("rrd", "R620: no se pudo iniciar inflate");
+                    return;
+                  }
+                  uint8_t buf[1024];
+                  bool error = false;
+                  size_t total = 0;
+                  // Proxmox no envia Content-Length: hay que leer hasta que
+                  // la conexion se cierra, no fiarse de is_read_complete().
+                  for (;;) {
+                    int n = response->read(buf, sizeof(buf));
+                    if (n > 0) {
+                      total += (size_t) n;
+                      parser.feed(buf, (size_t) n);
+                      continue;
+                    }
+                    if (n == 0 && response->is_read_complete())
+                      break;
+                    error = true;
+                    break;
+                  }
+                  if (!error && parser.finish()) {
+                    rrd_r620 = tmp;
+                    ESP_LOGI("rrd", "R620 rrddata: %d muestras (%u bytes)", (int) rrd_r620.count, (unsigned) total);
+                  } else {
+                    ESP_LOGW("rrd", "R620 rrddata no valido (%u bytes)", (unsigned) total);
+                  }
+          on_error:
+            then:
+              - logger.log: "PROXMOX2: error al consultar /rrddata"
+
+  # ---------------------------------------------------------------------------
+  # Tiempo de Fuenlabrada: Open-Meteo directo, sin API key, sin HA y sin PC.
+  # Se consulta cada 15 min. startup_delay 30 s para no solapar con storages
+  # (12 s), estados/RRD (20 s) ni Telegram (8 s) al arrancar.
+  # ---------------------------------------------------------------------------
+  - interval: 15min
+    startup_delay: 30s
+    then:
+      - http_request.get:
+          url: "https://api.open-meteo.com/v1/forecast?latitude=40.2844&longitude=-3.8728&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code&timezone=Europe%2FMadrid"
+          request_headers:
+            Accept-Encoding: identity
+          capture_response: true
+          max_response_buffer_size: 1kB
+          timeout: 15s
+          on_response:
+            then:
+              - lambda: |-
+                  bool ok = json::parse_json(body, [](JsonObject root) {
+                    JsonObject cur = root["current"].as<JsonObject>();
+                    if (cur.isNull())
+                      return false;
+                    id(w_temp) = cur["temperature_2m"] | -999.0f;
+                    id(w_apar) = cur["apparent_temperature"] | -999.0f;
+                    id(w_hum) = cur["relative_humidity_2m"] | -1;
+                    id(w_code) = cur["weather_code"] | -999;
+                    const char *t = cur["time"];
+                    if (t != nullptr) {
+                      std::string s(t);
+                      size_t p = s.find('T');
+                      id(w_hora) = (p == std::string::npos) ? s : s.substr(p + 1);
+                    }
+                    return true;
+                  });
+                  if (ok)
+                    ESP_LOGI("tiempo", "Fuenlabrada: %.1f C, codigo %d, %s",
+                             id(w_temp), id(w_code), id(w_hora).c_str());
+                  else
+                    ESP_LOGW("tiempo", "respuesta Open-Meteo no valida");
+          on_error:
+            then:
+              - logger.log: "TIEMPO: error al consultar Open-Meteo"
+
+  # ---------------------------------------------------------------------------
+  # Telegram: un bot, un chat. getUpdates con offset para no repetir mensajes.
+  # El token y el chat ID estan en secrets.yaml; aqui solo se construye la URL.
+  # ---------------------------------------------------------------------------
+  - interval: 15s
+    startup_delay: 8s
+    then:
+      - http_request.get:
+          url: !lambda |-
+            return id(tg_url) + "&offset=" + std::to_string(id(tg_offset));
+          request_headers:
+            Accept-Encoding: identity
+          capture_response: true
+          # 2 kB: un update con texto largo supera 1 kB; 4 kB fragmentaba el heap.
+          max_response_buffer_size: 2kB
+          timeout: 10s
+          on_response:
+            then:
+              - lambda: |-
+                  ESP_LOGI("telegram", "respuesta %u bytes, offset=%d", (unsigned) body.size(), (int) id(tg_offset));
+                  bool ok = json::parse_json(body, [](JsonObject root) {
+                    if (!(root["ok"] | false))
+                      return false;
+                    JsonArray upds = root["result"].as<JsonArray>();
+                    ESP_LOGI("telegram", "updates=%d", (int) upds.size());
+                    for (JsonObject upd : upds) {
+                      long uid = upd["update_id"] | -1;
+                      if (uid >= 0 && uid >= (long) id(tg_offset))
+                        id(tg_offset) = (int) uid + 1;
+                      JsonObject msg = upd["message"].as<JsonObject>();
+                      if (msg.isNull())
+                        msg = upd["edited_message"].as<JsonObject>();
+                      if (msg.isNull())
+                        continue;
+                      long chat = msg["chat"]["id"] | 0;
+                      const char *txt = msg["text"];
+                      ESP_LOGI("telegram", "update chat=%ld txt=%.40s", chat, txt == nullptr ? "(null)" : txt);
+                      if (chat == (long) id(tg_chat_id) && txt != nullptr && *txt != '\0') {
+                        std::string s(txt);
+                        if (s.size() > 100)
+                          s = s.substr(0, 100);
+                        id(tg_texto) = s;
+                        id(tg_hasta) = millis() + 15000;
+                        ESP_LOGI("telegram", "Mostrando: %.60s", s.c_str());
+                      }
+                    }
+                    return true;
+                  });
+                  if (!ok)
+                    ESP_LOGW("telegram", "getUpdates no valido");
+          on_error:
+            then:
+              - logger.log:
+                  format: "TELEGRAM: error al consultar getUpdates"
+                  level: INFO
