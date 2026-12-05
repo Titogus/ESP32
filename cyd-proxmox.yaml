@@ -89,8 +89,10 @@ http_request:
   id: http_proxmox
   timeout: 25s
   verify_ssl: false
-  # 2 para que el polling de Telegram no choque con las consultas Proxmox.
-  max_concurrent_requests: 2
+  # 1: serializa TLS/HTTP. Con 2 habia picos de dos handshakes a la vez que
+  # dejaban el heap sin 1,6 kB para el buffer de glifos de LVGL y la hora
+  # desaparecia unos segundos. Mejor esperar una peticion que quedarse sin texto.
+  max_concurrent_requests: 1
 
 # -----------------------------------------------------------------------------
 # Reloj (SNTP). Zona horaria de España.

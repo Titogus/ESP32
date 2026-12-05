@@ -53,6 +53,10 @@ QUE HACE
   escalonan al arrancar (lista de storages a 12 s, estados/RRD a 20 s) y sus
   buffers se han reducido (6 kB / 3 kB / 2 kB). ESPHome 2026.11 fija el
   malloc custom de LVGL, asi que no se puede cambiar el pool por sdkconfig.
+- HTTP/TLS en serie: http_request usa max_concurrent_requests: 1. Con 2 se
+  solapaban dos handshakes TLS y el heap se quedaba sin ~1,6 kB para el buffer
+  de glifos de LVGL; la fecha y la hora desaparecian unos segundos. En 150 s
+  de prueba con 1 no hubo "Failed to allocate" ni cortes de API.
 - Emojis: el recuadro usa la fuente "montserrat_20_emoji", que combina
   Montserrat (GF_Latin_Core) con glifos monocromos de Noto Emoji
   (fonts/NotoEmoji-Regular.ttf, OFL-1.1). Solo estan incluidos los emojis
