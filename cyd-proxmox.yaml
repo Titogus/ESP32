@@ -851,9 +851,6 @@ lvgl:
             text_font: montserrat_20
             text_color: 0xBDFF00
             text_align: CENTER
-            # El label ocupa todo el ancho a la altura del boton; sin esto
-            # LVGL lo pone por encima y se come los clicks del boton.
-            clickable: false
         - obj:
             x: 15
             y: 56
