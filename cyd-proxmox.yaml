@@ -177,12 +177,6 @@ touchscreen:
       x_max: 3539
       y_min: 613
       y_max: 3469
-    # Guardar el punto del primer contacto para las zonas que necesitan
-    # distinguir el boton de luces del resto de la franja tactil.
-    on_touch:
-      - lambda: |-
-          id(toque_x) = touch.x;
-          id(toque_y) = touch.y;
 
 # -----------------------------------------------------------------------------
 # Datos publicados por Home Assistant (package proxmox_cyd.yaml)
@@ -402,23 +396,6 @@ globals:
     restore_value: no
     initial_value: 'false'
 
-  # Estado visual del boton de las luces de la terraza (ambas encendidas).
-  - id: terraza_btn_on
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-
-  # Ultimo punto tocado (coordenadas calibradas). Permite que la zona de
-  # navegacion ignore la esquina donde esta el boton de las luces.
-  - id: toque_x
-    type: int
-    restore_value: no
-    initial_value: '0'
-  - id: toque_y
-    type: int
-    restore_value: no
-    initial_value: '0'
-
   # Tiempo de Fuenlabrada (Open-Meteo directo, sin clave ni Home Assistant).
   # -999 = todavia no se ha recibido una respuesta valida.
   - id: w_temp
@@ -566,27 +543,19 @@ binary_sensor:
       - logger.log:
           format: "TACTIL: tiempo x=%d y=%d"
           args: [x, y]
-      # Esquina del boton de luces de la terraza: el click lo gestiona LVGL,
-      # aqui solo se evita que ademas navegue a la pagina del tiempo.
       - if:
           condition:
-            lambda: 'return id(toque_x) <= 60 && id(toque_y) >= 238;'
+            lvgl.page.is_showing: page_inicio
           then:
-            - logger.log: "TACTIL: zona boton terraza (sin navegar)"
+            - lvgl.page.show:
+                id: page_tiempo
           else:
             - if:
                 condition:
-                  lvgl.page.is_showing: page_inicio
+                  lvgl.page.is_showing: page_tiempo
                 then:
                   - lvgl.page.show:
-                      id: page_tiempo
-                else:
-                  - if:
-                      condition:
-                        lvgl.page.is_showing: page_tiempo
-                      then:
-                        - lvgl.page.show:
-                            id: page_inicio
+                      id: page_inicio
 
   - platform: touchscreen
     touchscreen_id: tacto
@@ -728,23 +697,6 @@ binary_sensor:
           else:
             - logger.log: "TERMO: zona pulsada pero page_termo no activa"
 
-  # Estado real de las dos luces Hue de la terraza. Se usa solo para pintar
-  # el boton ON/OFF de la pantalla de inicio.
-  - platform: homeassistant
-    entity_id: light.terraza_izquierda
-    name: "Terraza izquierda estado"
-    id: terraza_izq_on
-    internal: true
-    on_state:
-      - script.execute: script_btn_terraza
-  - platform: homeassistant
-    entity_id: light.terraza_derecha
-    name: "Terraza derecha estado"
-    id: terraza_der_on
-    internal: true
-    on_state:
-      - script.execute: script_btn_terraza
-
 # -----------------------------------------------------------------------------
 # LVGL 9 - tema neon
 # -----------------------------------------------------------------------------
@@ -802,44 +754,6 @@ lvgl:
             text: "- - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
             text_font: montserrat_8
             text_color: 0x300442
-        # Boton pequeno de las luces de la terraza. Arriba a la derecha, a la
-        # altura del titulo y fuera del banner de Telegram. La zona tactil
-        # "Zona tiempo" ignora esta esquina para que el boton no navegue.
-        - button:
-            id: btn_terraza
-            x: 252
-            y: 36
-            width: 60
-            height: 16
-            radius: 8
-            pad_all: 0
-            bg_color: 0x2A0A12
-            bg_opa: COVER
-            border_width: 1
-            border_color: 0xFF2C94
-            widgets:
-              - label:
-                  id: btn_terraza_txt
-                  text: "LUZ OFF"
-                  text_font: montserrat_8
-                  text_color: 0xFFFFFF
-                  align: CENTER
-            on_click:
-              - if:
-                  condition:
-                    lambda: 'return id(terraza_izq_on).state && id(terraza_der_on).state;'
-                  then:
-                    - homeassistant.action:
-                        action: light.turn_off
-                        data:
-                          entity_id: "light.terraza_izquierda,light.terraza_derecha"
-                  else:
-                    - homeassistant.action:
-                        action: light.turn_on
-                        data:
-                          entity_id: "light.terraza_izquierda,light.terraza_derecha"
-                          color_name: "red"
-
         - label:
             id: ini_titulo
             x: 0
@@ -2214,30 +2128,6 @@ script:
           on_error:
             then:
               - logger.log: "PROXMOX1: error al consultar /storage/{id}/status"
-
-# -----------------------------------------------------------------------------
-# Boton de luces de la terraza (pantalla de inicio)
-# -----------------------------------------------------------------------------
-# Home Assistant publica el estado de las dos luces Hue; el boton se repinta
-# solo cuando el estado combinado cambia (encendidas/apagadas).
-  - id: script_btn_terraza
-    then:
-      - if:
-          condition:
-            lambda: 'return (id(terraza_izq_on).state && id(terraza_der_on).state) != id(terraza_btn_on);'
-          then:
-            - lambda: 'id(terraza_btn_on) = id(terraza_izq_on).state && id(terraza_der_on).state;'
-            - lvgl.widget.update:
-                id: btn_terraza
-                bg_color: !lambda |-
-                  return id(terraza_btn_on) ? lv_color_make(0xFF, 0x00, 0x00)
-                                            : lv_color_make(0x2A, 0x0A, 0x12);
-            - lvgl.label.update:
-                id: btn_terraza_txt
-                text: !lambda 'return std::string(id(terraza_btn_on) ? "LUZ ON" : "LUZ OFF");'
-            - lambda: |-
-                ESP_LOGI("terraza", "Luces terraza: %s",
-                         id(terraza_btn_on) ? "ON" : "OFF");
 
 # -----------------------------------------------------------------------------
 # Refresco de etiquetas y barras (LVGL no actualiza textos lambda solo).

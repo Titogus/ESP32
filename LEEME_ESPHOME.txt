@@ -70,14 +70,6 @@ QUE HACE
   PC): lat 40.2844 / lon -3.8728, timezone Europe/Madrid. Respuesta de ~500 B,
   buffer de 1 kB y Accept-Encoding: identity. El recuadro de Telegram tambien
   aparece en esta pagina.
-- Boton de LUCES DE TERRAZA en la pantalla de inicio: pastilla pequena
-  (60x16) arriba a la derecha, a la altura del titulo. Alterna las dos luces
-  Hue (light.terraza_izquierda y light.terraza_derecha) en rojo: primera
-  pulsacion enciende ambas en rojo, segunda las apaga. El boton muestra
-  "LUZ OFF" con fondo oscuro o "LUZ ON" con fondo rojo segun el estado real
-  que publica HA (sensores internos homeassistant). La esquina tactil de la
-  franja superior bajo el boton se ignora para que pulsarlo no navegue a
-  TIEMPO. Es la unica excepcion al diseno sin botones LVGL.
 - Dashboard creado en HA: "Proxmox CYD" (url /proxmox-cyd), con una
   vista "Servidores Proxmox" que muestra ambos servidores y botones para
   rotar el storage de cada uno.
@@ -160,8 +152,6 @@ La clave API es la del secrets.yaml.
 NAVEGACION TACTIL (identica al tema neon)
 -------------------------------------------------------------------------------
 - Inicio: mitad izquierda -> R720xd, mitad derecha -> R620.
-- Inicio, boton "LUZ OFF/ON" (arriba a la derecha): enciende o apaga las dos
-  luces de la terraza en rojo. La esquina tactil bajo el boton no navega.
 - En R720xd/R620: tocar la cabecera (y <= 40) -> volver al inicio.
 - En R720xd: tocar el bloque DISCO (x_crudo 190..215) -> rota el storage.
   El CYD descarga la lista de /nodes/R720xd/storage, la ordena y consulta
